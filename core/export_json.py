@@ -1,19 +1,22 @@
 import json
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
 from core.analysis import (
-    dealer_streak, holder_history_count, holder_pct_streak, pe_river,
-    revenue_history_count, revenue_streak, single_quarter_income, stop_decline_streak,
+    MIN_HISTORY_MONTHS,
+    MIN_HISTORY_WEEKS,
+    count_streak,
+    dealer_streak,
+    holder_history_count,
+    holder_pct_streak,
+    pe_river,
+    revenue_history_count,
+    revenue_streak,
+    single_quarter_income,
+    stop_decline_streak,
 )
 from core.calendar import is_trading_day, trading_days_between
-
-TW_TZ = timezone(timedelta(hours=8))
-
-# IMP-3:少於這個期數的歷史,streak 是「資料不足」而非「真的只連續這麼多期」,
-# 見 core/analysis.py revenue_history_count() / holder_history_count()。
-MIN_HISTORY_MONTHS = 6   # 月營收 YoY 連續月數(monthly_revenue)
-MIN_HISTORY_WEEKS = 6    # 千張大戶佔比連續週數(holder_distribution)
+from core.http import TW_TZ
 
 # 每日更新的資料源落後超過這麼多個交易日,視為資料源失效而非正常延遲:數值改輸出 null、
 # 從 verified 移到 unavailable——停更兩個月的融資餘額看起來跟真的一樣,
@@ -21,8 +24,7 @@ MIN_HISTORY_WEEKS = 6    # 千張大戶佔比連續週數(holder_distribution)
 MAX_DAILY_LAG = 5
 
 # IMP-5:依台灣財報法定申報截止日(Q1 5/15、H1(Q2) 8/14、Q3 11/14、年報(Q4) 次年 3/31),
-# 推算「目前 pe_river 用的 trailing EPS 分母」下一次會在哪個月被換血(見 balance_sheet.py
-# 同一套截止日邏輯)。key 是目前 gross_margin.period 的季別,value 是 (下次換血月, 日, 年份位移)。
+# 推算「目前 pe_river 用的 trailing EPS 分母」下一次會在哪個月被換血。
 _NEXT_REBASE = {"Q1": ("08", "14", 0), "Q2": ("11", "14", 0), "Q3": ("03", "31", 1), "Q4": ("05", "15", 1)}
 
 
@@ -44,10 +46,7 @@ def _next_rebase_expected(period):
 
 
 def _next_rebase_deadline_ymd(period):
-    """'2026Q1' -> '20260814'(下一期財報法定申報截止日,YYYYMMDD)。
-    用來跟「執行當下日期」比對,判斷 gross_margin/pe_river 現在用的這期財報
-    是否已經過了下一期的申報截止日還沒換血——沒換血代表 TWSE 新一期資料還沒
-    公布或抓取失敗,不是程式算錯,但讀取方需要知道分母可能已經過期。"""
+    """'2026Q1' -> '20260814'(下一期財報法定申報截止日,YYYYMMDD)。"""
     if not period or len(period) < 6:
         return None
     year, q = int(period[:4]), period[4:]
@@ -58,17 +57,73 @@ def _next_rebase_deadline_ymd(period):
     return f"{year + year_offset}{month}{day}"
 
 
+def _max_quarter_for_date(date_str):
+    """'20260713' -> '2026Q3'(用來在歷史重跑時避免混入未來季度的財報)。"""
+    if not date_str or len(date_str) < 6:
+        return None
+    quarter = (int(date_str[4:6]) - 1) // 3 + 1
+    return f"{date_str[:4]}Q{quarter}"
+
+
 def _table_exists(conn, name):
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
     ).fetchone() is not None
 
 
+def _latest_trade_date(conn, table, bound=None):
+    if bound:
+        return conn.execute(
+            f"SELECT MAX(trade_date) FROM {table} WHERE trade_date <= ?", (bound,)
+        ).fetchone()[0]
+    return conn.execute(f"SELECT MAX(trade_date) FROM {table}").fetchone()[0]
+
+
+def _latest_row(conn, table, bound=None):
+    if bound:
+        return conn.execute(
+            f"SELECT * FROM {table} WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 1",
+            (bound,),
+        ).fetchone()
+    return conn.execute(
+        f"SELECT * FROM {table} ORDER BY trade_date DESC LIMIT 1"
+    ).fetchone()
+
+
+def _latest_by_stock_period(conn, table, max_period=None):
+    if max_period:
+        rows = conn.execute(f"""
+            SELECT * FROM {table} t
+            WHERE period = (
+                SELECT MAX(period) FROM {table}
+                WHERE stock_id = t.stock_id AND period <= ?
+            )
+        """, (max_period,)).fetchall()
+    else:
+        rows = conn.execute(f"""
+            SELECT * FROM {table} t
+            WHERE period = (
+                SELECT MAX(period) FROM {table}
+                WHERE stock_id = t.stock_id
+            )
+        """).fetchall()
+    return {r["stock_id"]: r for r in rows}
+
+
+def _resolve_watchlist(watchlist):
+    if watchlist is not None:
+        return dict(watchlist)
+    try:
+        import config
+
+        return dict(config.WATCHLIST)
+    except Exception:
+        return {}
+
+
 def _add_stale(stale, field, data_date, as_of, reason):
     """IMP-1:data_date/as_of 都是原始 YYYYMMDD 格式(未轉 ISO)。
-    lag_days 用交易日曆算(見 core/calendar.py trading_days_between),
-    同一個 field 只記一次——呼叫端(watchlist 內層 sbl_balance/holder_distribution)
-    本來就已经是「全觀察名單共用同一個最新日期」,不會重複記。"""
+    lag_days 用交易日曆算(見 core/calendar.py trading_days_between)。"""
     if not data_date or not as_of or data_date == as_of:
         return
     lag = trading_days_between(data_date, as_of)
@@ -93,28 +148,23 @@ def _dead_source(unavailable, field, label, data_date, lag):
     )
 
 
-def _check_quarter(stale, table, row, today_str, impact):
+def _check_quarter(stale, table, row, ref_date_str, impact):
     """財報/資產負債表:已過下一期法定申報截止日卻還停在舊一期時,列入 stale。"""
     deadline = _next_rebase_deadline_ymd(row["period"])
-    if deadline and today_str > deadline:
+    if deadline and ref_date_str > deadline:
         _add_stale(
-            stale, f"{table}[{row['stock_id']}]", deadline, today_str,
+            stale, f"{table}[{row['stock_id']}]", deadline, ref_date_str,
             f"{row['stock_name']} 最新一期仍是 {row['period']},已超過下一期"
             f"法定申報截止日({_iso(deadline)})卻未換新一期,{impact}",
         )
 
 
-def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
+def build_weekly_scan(db_path, date_str=None, fetch_errors=None, watchlist=None):
     """把 SQLite 裡的資料組成給 AI 判讀用的正規化 JSON。
-    只放實際有抓到的資料;抓不到的欄位(大盤指數、個股股價/PE、市場層級融資
-    彙總)一律列在 data_quality.unavailable,不用假數字填充。
+    只放實際有抓到的資料;抓不到的欄位一律列在 data_quality.unavailable,不用假數字填充。
 
-    date_str 是這次 main.py 執行時實際要抓的日期(YYYYMMDD),用來判斷
-    market_closed(見 core/calendar.py);未傳入時(例如直接呼叫這支函式測試)
-    退回用 datetime.now() 當作判斷基準。
-
-    fetch_errors 是這次執行抓取失敗的資料源 {provider 名稱: [錯誤說明]},
-    照實列進 data_quality.unavailable。
+    date_str 是這次 main.py 執行時實際要抓的日期(YYYYMMDD),同時作為所有查詢的日期上限
+    (trade_date <= date_str),確保重跑歷史日期時不會混入該日之後才寫入的資料。
     """
     fetch_errors = fetch_errors or {}
     conn = sqlite3.connect(db_path)
@@ -132,18 +182,16 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
     ]
 
     for name, errors in fetch_errors.items():
-        unavailable.append(f"{name}——本次抓取失敗或不完整({'; '.join(errors)}),"
-                           "若仍有輸出數值則是先前存檔的資料,請核對該區塊自己的日期")
+        unavailable.append(
+            f"{name}——本次抓取失敗或不完整({'; '.join(errors)}),"
+            "若仍有輸出數值則是先前存檔的資料,請核對該區塊自己的日期"
+        )
 
-    anchor = conn.execute("SELECT MAX(trade_date) FROM market_chip").fetchone()[0] \
-        if _table_exists(conn, "market_chip") else None
+    bound = date_str
+    anchor = _latest_trade_date(conn, "market_chip", bound) if _table_exists(conn, "market_chip") else None
 
-    # IMP-2:revision 不是呼叫端手動指定的旗標,而是拿「實際執行當下的日期」跟
-    # as_of(anchor)比對自動推算——晚間 20:00 執行時兩者是同一天(draft);
-    # 次日早盤 08:30 用前一交易日重跑,或任何時候補跑過去某一天,執行日都會
-    # 晚於 as_of(final)。這樣不管是排程觸發還是事後手動補跑,標記都會反映
-    # 「這天的 T+1 資料現在應該已經公布完整」這個事實,不會因為忘記傳旗標而錯標。
     today_str = datetime.now(TW_TZ).strftime("%Y%m%d")
+    effective_date = date_str or today_str
     revision = "final" if anchor and today_str > anchor else "draft"
 
     result = {
@@ -153,9 +201,7 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
         "generated_at": datetime.now(TW_TZ).isoformat(),
     }
 
-    # 休市判斷:依 TWSE 官方休市日曆,把「當天沒有資料」明確拆成「休市」跟
-    # 「日曆本身無法判斷」兩種情況,不再是含糊的單一 unavailable 說明(見 core/calendar.py)。
-    trading_day = is_trading_day(date_str or datetime.now(TW_TZ).strftime("%Y%m%d"))
+    trading_day = is_trading_day(effective_date)
     if trading_day is None:
         unavailable.append(
             "market_closed 明確標記——TWSE 官方休市日曆本次無法取得,或該年度尚未公告,"
@@ -168,9 +214,7 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
 
     # 大盤指數(收盤/漲跌/成交量)
     if _table_exists(conn, "market_index"):
-        r = conn.execute(
-            "SELECT * FROM market_index ORDER BY trade_date DESC LIMIT 1"
-        ).fetchone()
+        r = _latest_row(conn, "market_index", bound)
         if r:
             result["market_index"] = {
                 "trade_date": _iso(r["trade_date"]),
@@ -185,16 +229,16 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
                                "volume_yi_core = 扣除上述項目,與中央社等媒體報導口徑相同",
             }
             if r["volume_yi_core"] is None:
-                unavailable.append("market_index.volume_yi_core(媒體口徑成交金額)——零股/盤後定價/鉅額"
-                                   "明細本次未能全部取得,不輸出口徑不完整的數字")
+                unavailable.append(
+                    "market_index.volume_yi_core(媒體口徑成交金額)——零股/盤後定價/鉅額"
+                    "明細本次未能全部取得,不輸出口徑不完整的數字"
+                )
             _add_stale(stale, "market_index", r["trade_date"], anchor, "TWSE 來源更新延遲")
             verified.append("market_index")
 
-    # VIX 恐慌指數(FRED VIXCLS)——總經條件單訊號,如 VIX>35 極端恐慌
+    # VIX 恐慌指數(FRED VIXCLS)
     if _table_exists(conn, "market_vix"):
-        r = conn.execute(
-            "SELECT * FROM market_vix ORDER BY trade_date DESC LIMIT 1"
-        ).fetchone()
+        r = _latest_row(conn, "market_vix", bound)
         if r:
             result["market_vix"] = {
                 "trade_date": _iso(r["trade_date"]),
@@ -207,9 +251,7 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
 
     # 全市場融資融券餘額(散戶槓桿總量)
     if _table_exists(conn, "market_margin"):
-        r = conn.execute(
-            "SELECT * FROM market_margin ORDER BY trade_date DESC LIMIT 1"
-        ).fetchone()
+        r = _latest_row(conn, "market_margin", bound)
         lag = _lag(r["trade_date"], anchor) if r else 0
         if r and lag > MAX_DAILY_LAG:
             result["market_margin"] = None
@@ -232,11 +274,18 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
 
     # 大盤三大法人近 5 日
     if _table_exists(conn, "market_chip"):
-        rows = conn.execute("""
-            SELECT trade_date, foreign_net, trust_net, dealer_self_net,
-                   dealer_hedge_net, dealer_total_net
-            FROM market_chip ORDER BY trade_date DESC LIMIT 5
-        """).fetchall()
+        if bound:
+            rows = conn.execute("""
+                SELECT trade_date, foreign_net, trust_net, dealer_self_net,
+                       dealer_hedge_net, dealer_total_net
+                FROM market_chip WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 5
+            """, (bound,)).fetchall()
+        else:
+            rows = conn.execute("""
+                SELECT trade_date, foreign_net, trust_net, dealer_self_net,
+                       dealer_hedge_net, dealer_total_net
+                FROM market_chip ORDER BY trade_date DESC LIMIT 5
+            """).fetchall()
         if rows:
             result["institutional_5d"] = [{
                 "trade_date": _iso(r["trade_date"]),
@@ -252,35 +301,28 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
 
     # 自營商(自行買賣)連續方向——核心指標
     if _table_exists(conn, "market_chip"):
-        streak = dealer_streak(conn, 6)
+        streak = dealer_streak(conn, 6, as_of=bound)
         if streak:
-            # streak 是 DESC(最新日在前),從最新日往回數,遇到變號就停
-            signs = ["買" if v > 0 else "賣" for _, v in streak]
-            streak_days = 1
-            for s in signs[1:]:
-                if s != signs[0]:
-                    break
-                streak_days += 1
+            streak_days, direction = count_streak(streak, "買", "賣")
             result["dealer_self_streak"] = {
                 "target": "market_dealer_self",
                 "source": "TWSE-BFI82U",
                 "unit": "億元",
                 "recent": [{"trade_date": _iso(d), "net": v} for d, v in streak],
                 "streak_days": streak_days,
-                "streak_direction": signs[0] if signs else None,
-                "signal": f"連{streak_days}{signs[0]}超" if streak_days >= 5 else None,
+                "streak_direction": direction,
+                "signal": f"連{streak_days}{direction}超" if streak_days >= 5 and direction else None,
             }
             verified.append("dealer_self_streak")
 
-    # 三大法人期貨未平倉(TAIFEX API 只給最新一個交易日,不一定等於 anchor 日期)
+    # 三大法人期貨未平倉
     if _table_exists(conn, "foreign_futures_oi"):
-        fut_latest = conn.execute("SELECT MAX(trade_date) FROM foreign_futures_oi").fetchone()[0]
+        fut_latest = _latest_trade_date(conn, "foreign_futures_oi", bound)
         if fut_latest:
             rows = conn.execute("""
                 SELECT contract_code, institution_type, oi_long, oi_short, oi_net
                 FROM foreign_futures_oi WHERE trade_date = ?
             """, (fut_latest,)).fetchall()
-            # headline 沿用舊定義:臺股期貨的外資淨未平倉(最常被拿來當風向指標)
             headline = next((
                 r for r in rows
                 if r["contract_code"] == "臺股期貨" and r["institution_type"] == "外資及陸資"
@@ -303,14 +345,11 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
             verified.append("foreign_futures_oi")
             _add_stale(stale, "foreign_futures_oi", fut_latest, anchor, "TAIFEX T+1 公布")
 
-    # 觀察名單個股法說會(MOPS t100sb02_1),只列今天以後的場次
+    # 觀察名單個股法說會(MOPS t100sb02_1),只列 effective_date 以後的場次
     if _table_exists(conn, "ir_conference"):
-        today_str = datetime.now(TW_TZ).strftime("%Y%m%d")
         rows = conn.execute("""
             SELECT * FROM ir_conference WHERE conf_date >= ? ORDER BY conf_date
-        """, (today_str,)).fetchall()
-        # 一律輸出這個欄位:空陣列 = 查過了,目前沒有已公告的未來場次。
-        # 查詢有失敗時不列入 verified,空陣列不能解讀成「沒有場次」(見 unavailable)。
+        """, (effective_date,)).fetchall()
         result["ir_conferences_upcoming"] = [{
             "stock_id": r["stock_id"],
             "stock_name": r["stock_name"],
@@ -323,118 +362,146 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
         if "ir_conference" not in fetch_errors:
             verified.append("ir_conferences_upcoming")
 
-    # watchlist:個股三大法人 + 融資融券 + 收盤價
-    # 以 stock_chip 自己最新的一天為準,不要求和大盤 anchor 同一天——
-    # 跟 foreign_futures_oi 一樣,TWSE 個股三大法人/收盤價 API 常常比大盤指數
-    # 慢好幾天更新,硬要求同天會讓整段資料在 API 落後時消失不見。
-    # 每筆 entry 仍帶自己的 trade_date,不會誤標成 anchor 當天的資料。
+    # watchlist:以 WATCHLIST 為主鍵驅動(避免個股當日三大法人進出為 0 沒出現在 T86 時
+    # 整檔從 JSON 消失),並對所有逐日表補齊 stale 與 MAX_DAILY_LAG 檢查。
+    stock_chip_by_id = {}
+    stock_latest = None
     if _table_exists(conn, "stock_chip"):
-        stock_latest = conn.execute("SELECT MAX(trade_date) FROM stock_chip").fetchone()[0]
-        stock_rows = conn.execute(
-            "SELECT * FROM stock_chip WHERE trade_date = ?", (stock_latest,)
-        ).fetchall() if stock_latest else []
-        # 融資融券/借券賣出(MI_MARGN/TWT93U)約 21:00 後才公布,常比 stock_chip 晚一天,
-        # 各自取自己最新一天(帶自己的日期),不要求跟 stock_chip 同一天;
-        # 落後超過 MAX_DAILY_LAG 時整段改 null 並列入 unavailable。
-        margin_by_id = {}
-        margin_latest = None
-        if _table_exists(conn, "margin_balance"):
-            margin_latest = conn.execute("SELECT MAX(trade_date) FROM margin_balance").fetchone()[0]
-            margin_lag = _lag(margin_latest, anchor)
-            if margin_latest and margin_lag > MAX_DAILY_LAG:
-                _dead_source(unavailable, "watchlist[].margin_balance", "個股融資融券",
-                             margin_latest, margin_lag)
-                margin_latest = None
-            elif margin_latest:
-                margin_by_id = {
-                    r["stock_id"]: r for r in conn.execute(
-                        "SELECT * FROM margin_balance WHERE trade_date = ?", (margin_latest,)
-                    ).fetchall()
-                }
-        sbl_by_id = {}
-        sbl_dead = False
-        if _table_exists(conn, "sbl_balance"):
-            sbl_latest = conn.execute("SELECT MAX(trade_date) FROM sbl_balance").fetchone()[0]
-            sbl_lag = _lag(sbl_latest, anchor)
-            if sbl_latest and sbl_lag > MAX_DAILY_LAG:
-                sbl_dead = True
-                _dead_source(unavailable, "watchlist[].sbl_balance", "個股借券賣出餘額",
-                             sbl_latest, sbl_lag)
-            elif sbl_latest:
-                sbl_by_id = {
-                    r["stock_id"]: r for r in conn.execute(
-                        "SELECT * FROM sbl_balance WHERE trade_date = ?", (sbl_latest,)
-                    ).fetchall()
-                }
-        quote_by_id = {}
-        if _table_exists(conn, "stock_quote"):
-            quote_latest = conn.execute("SELECT MAX(trade_date) FROM stock_quote").fetchone()[0]
-            if quote_latest:
-                quote_by_id = {
-                    r["stock_id"]: r for r in conn.execute(
-                        "SELECT * FROM stock_quote WHERE trade_date = ?", (quote_latest,)
-                    ).fetchall()
-                }
-        # 月營收/財報屬低頻資料,各自取每檔股票自己最新一期,不要求跟大盤/個股
-        # 三大法人同一天——理由同 foreign_futures_oi、watchlist 本身的落後資料處理原則。
-        revenue_by_id = {}
-        if _table_exists(conn, "monthly_revenue"):
-            revenue_by_id = {
-                r["stock_id"]: r for r in conn.execute("""
-                    SELECT * FROM monthly_revenue mr
-                    WHERE period = (SELECT MAX(period) FROM monthly_revenue WHERE stock_id = mr.stock_id)
-                """).fetchall()
+        stock_latest = _latest_trade_date(conn, "stock_chip", bound)
+        if stock_latest:
+            stock_chip_by_id = {
+                r["stock_id"]: r for r in conn.execute(
+                    "SELECT * FROM stock_chip WHERE trade_date = ?", (stock_latest,)
+                ).fetchall()
             }
-        financial_by_id = {}
-        if _table_exists(conn, "financial_income"):
-            financial_by_id = {
-                r["stock_id"]: r for r in conn.execute("""
-                    SELECT * FROM financial_income fi
-                    WHERE period = (SELECT MAX(period) FROM financial_income WHERE stock_id = fi.stock_id)
-                """).fetchall()
+
+    margin_by_id = {}
+    margin_latest = None
+    if _table_exists(conn, "margin_balance"):
+        margin_latest = _latest_trade_date(conn, "margin_balance", bound)
+        margin_lag = _lag(margin_latest, anchor)
+        if margin_latest and margin_lag > MAX_DAILY_LAG:
+            _dead_source(
+                unavailable, "watchlist[].margin_balance", "個股融資融券",
+                margin_latest, margin_lag,
+            )
+            margin_latest = None
+        elif margin_latest:
+            margin_by_id = {
+                r["stock_id"]: r for r in conn.execute(
+                    "SELECT * FROM margin_balance WHERE trade_date = ?", (margin_latest,)
+                ).fetchall()
             }
-        balance_sheet_by_id = {}
-        if _table_exists(conn, "balance_sheet"):
-            balance_sheet_by_id = {
-                r["stock_id"]: r for r in conn.execute("""
-                    SELECT * FROM balance_sheet bs
-                    WHERE period = (SELECT MAX(period) FROM balance_sheet WHERE stock_id = bs.stock_id)
-                """).fetchall()
+
+    sbl_by_id = {}
+    sbl_latest = None
+    sbl_dead = False
+    if _table_exists(conn, "sbl_balance"):
+        sbl_latest = _latest_trade_date(conn, "sbl_balance", bound)
+        sbl_lag = _lag(sbl_latest, anchor)
+        if sbl_latest and sbl_lag > MAX_DAILY_LAG:
+            sbl_dead = True
+            _dead_source(
+                unavailable, "watchlist[].sbl_balance", "個股借券賣出餘額",
+                sbl_latest, sbl_lag,
+            )
+            sbl_latest = None
+        elif sbl_latest:
+            sbl_by_id = {
+                r["stock_id"]: r for r in conn.execute(
+                    "SELECT * FROM sbl_balance WHERE trade_date = ?", (sbl_latest,)
+                ).fetchall()
             }
-        holder_by_id = {}
-        if _table_exists(conn, "holder_distribution"):
-            holder_latest = conn.execute("SELECT MAX(trade_date) FROM holder_distribution").fetchone()[0]
-            if holder_latest:
-                holder_by_id = {
-                    r["stock_id"]: r for r in conn.execute(
-                        "SELECT * FROM holder_distribution WHERE trade_date = ?", (holder_latest,)
-                    ).fetchall()
-                }
-        price_action_by_id = {}
-        if _table_exists(conn, "stock_price_action"):
-            price_latest = conn.execute("SELECT MAX(trade_date) FROM stock_price_action").fetchone()[0]
-            if price_latest:
-                price_action_by_id = {
-                    r["stock_id"]: r for r in conn.execute(
-                        "SELECT * FROM stock_price_action WHERE trade_date = ?", (price_latest,)
-                    ).fetchall()
-                }
-        has_revenue_momentum = has_gross_margin = has_pe_river = has_price_action = False
-        has_balance_sheet = has_sbl_balance = has_holder_distribution = has_margin_balance = False
-        watchlist = []
-        for r in stock_rows:
+
+    quote_by_id = {}
+    quote_latest = None
+    if _table_exists(conn, "stock_quote"):
+        quote_latest = _latest_trade_date(conn, "stock_quote", bound)
+        if quote_latest:
+            quote_by_id = {
+                r["stock_id"]: r for r in conn.execute(
+                    "SELECT * FROM stock_quote WHERE trade_date = ?", (quote_latest,)
+                ).fetchall()
+            }
+
+    max_rev_period = bound[:6] if bound else None
+    max_quarter = _max_quarter_for_date(bound) if bound else None
+
+    revenue_by_id = _latest_by_stock_period(conn, "monthly_revenue", max_rev_period) \
+        if _table_exists(conn, "monthly_revenue") else {}
+    financial_by_id = _latest_by_stock_period(conn, "financial_income", max_quarter) \
+        if _table_exists(conn, "financial_income") else {}
+    balance_sheet_by_id = _latest_by_stock_period(conn, "balance_sheet", max_quarter) \
+        if _table_exists(conn, "balance_sheet") else {}
+
+    holder_by_id = {}
+    holder_latest = None
+    if _table_exists(conn, "holder_distribution"):
+        holder_latest = _latest_trade_date(conn, "holder_distribution", bound)
+        if holder_latest:
+            holder_by_id = {
+                r["stock_id"]: r for r in conn.execute(
+                    "SELECT * FROM holder_distribution WHERE trade_date = ?", (holder_latest,)
+                ).fetchall()
+            }
+
+    price_action_by_id = {}
+    price_latest = None
+    if _table_exists(conn, "stock_price_action"):
+        price_latest = _latest_trade_date(conn, "stock_price_action", bound)
+        if price_latest:
+            price_action_by_id = {
+                r["stock_id"]: r for r in conn.execute(
+                    "SELECT * FROM stock_price_action WHERE trade_date = ?", (price_latest,)
+                ).fetchall()
+            }
+
+    target_stocks = _resolve_watchlist(watchlist)
+    if not target_stocks:
+        # 若未傳入 watchlist 且環境無 watchlist.py,退回從資料庫各個股表收集標的
+        for mapping in (stock_chip_by_id, price_action_by_id, quote_by_id, margin_by_id, revenue_by_id):
+            for sid, row in mapping.items():
+                target_stocks.setdefault(sid, row["stock_name"])
+
+    if target_stocks:
+        has_stock_chip = has_revenue_momentum = has_gross_margin = has_pe_river = False
+        has_price_action = has_balance_sheet = has_sbl_balance = has_holder_distribution = False
+        has_margin_balance = has_quote = False
+        watchlist_out = []
+
+        for sid, wl_name in target_stocks.items():
+            sc = stock_chip_by_id.get(sid)
+            m = margin_by_id.get(sid)
+            sbl = sbl_by_id.get(sid)
+            hd = holder_by_id.get(sid)
+            q = quote_by_id.get(sid)
+            pa = price_action_by_id.get(sid)
+            rev = revenue_by_id.get(sid)
+            fin = financial_by_id.get(sid)
+            bs = balance_sheet_by_id.get(sid)
+            river = pe_river(conn, sid, as_of=bound) if _table_exists(conn, "stock_quote") else None
+
+            if not any((sc, m, sbl, hd, q, pa, rev, fin, bs, river)):
+                unavailable.append(f"watchlist[{sid}]({wl_name})——資料庫尚無此標的資料")
+                continue
+
             entry = {
-                "id": r["stock_id"],
-                "name": r["stock_name"],
-                "trade_date": _iso(r["trade_date"]),
-                "source": "TWSE-T86",
-                "unit_institutional": "張",
-                "foreign_net": r["foreign_net"],
-                "trust_net": r["trust_net"],
-                "dealer_self_net": r["dealer_self_net"],
-                "dealer_hedge_net": r["dealer_hedge_net"],
+                "id": sid,
+                "name": sc["stock_name"] if sc else wl_name,
             }
-            m = margin_by_id.get(r["stock_id"])
+
+            if sc:
+                has_stock_chip = True
+                entry.update({
+                    "trade_date": _iso(sc["trade_date"]),
+                    "source": "TWSE-T86",
+                    "unit_institutional": "張",
+                    "foreign_net": sc["foreign_net"],
+                    "trust_net": sc["trust_net"],
+                    "dealer_self_net": sc["dealer_self_net"],
+                    "dealer_hedge_net": sc["dealer_hedge_net"],
+                })
+
             if m:
                 has_margin_balance = True
                 entry.update({
@@ -445,7 +512,7 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
                     "short_balance": m["short_balance"],
                     "short_balance_chg": m["short_balance_chg"],
                 })
-            sbl = sbl_by_id.get(r["stock_id"])
+
             if sbl:
                 entry["sbl_balance"] = {
                     "trade_date": _iso(sbl["trade_date"]),
@@ -459,7 +526,7 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
                 has_sbl_balance = True
             elif sbl_dead:
                 entry["sbl_balance"] = None
-            hd = holder_by_id.get(r["stock_id"])
+
             if hd:
                 holder_entry = {
                     "trade_date": _iso(hd["trade_date"]),
@@ -469,44 +536,31 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
                     "big_holder_pct": hd["big_holder_pct"],
                     "total_holders": hd["total_holders"],
                 }
-                # IMP-3(套用同款防護):歷史不足 MIN_HISTORY_WEEKS 週時,streak
-                # 一定等於現有週數本身(例如只有 1 週快照,streak 必然是 1),
-                # 是「資料不足」而非「真的只連續這麼多週」,理由同 revenue_momentum。
-                history_weeks = holder_history_count(conn, r["stock_id"])
+                history_weeks = holder_history_count(conn, sid, as_of=bound)
                 if history_weeks < MIN_HISTORY_WEEKS:
                     holder_entry["streak_weeks"] = None
                     holder_entry["streak_direction"] = None
                     holder_entry["streak_note"] = f"history_insufficient({history_weeks}/{MIN_HISTORY_WEEKS})"
                 else:
-                    streak_rows = holder_pct_streak(conn, r["stock_id"], 6)
-                    if streak_rows:
-                        signs = ["增" if v > 0 else "減" for _, v in streak_rows]
-                        streak_weeks = 1
-                        for s in signs[1:]:
-                            if s != signs[0]:
-                                break
-                            streak_weeks += 1
-                        holder_entry["streak_weeks"] = streak_weeks
-                        holder_entry["streak_direction"] = signs[0]
+                    streak_rows = holder_pct_streak(conn, sid, 6, as_of=bound)
+                    streak_weeks, direction = count_streak(streak_rows, "增", "減")
+                    holder_entry["streak_weeks"] = streak_weeks
+                    holder_entry["streak_direction"] = direction
                 entry["holder_distribution"] = holder_entry
                 has_holder_distribution = True
-            q = quote_by_id.get(r["stock_id"])
+
             if q:
-                # ETF(如 0050)沒有本益比/淨值比,close 仍可能有值、pe/pb 會是 None
+                has_quote = True
                 entry.update({
+                    "quote_trade_date": _iso(q["trade_date"]),
                     "close": q["close"],
                     "dividend_yield": q["dividend_yield"],
                     "pe": q["pe"],
                     "pb": q["pb"],
                 })
 
-            pa = price_action_by_id.get(r["stock_id"])
             if pa:
-                # 獨立帶自己的 trade_date/close,不強制跟 stock_quote 同一天——
-                # 兩支 provider 來源不同 API,理由同本區塊其他低頻資料的落後處理原則。
-                # prev_close/prev_low 取資料庫裡「交易日曆上相鄰」的前一天,供止跌閘門
-                # (收盤 > 前日收盤 且 盤中低 > 前日盤中低)自動判定;不相鄰時一律 null。
-                prev, sd_count = stop_decline_streak(conn, r["stock_id"])
+                prev, sd_count = stop_decline_streak(conn, sid, as_of=bound)
                 entry["price_action"] = {
                     "trade_date": _iso(pa["trade_date"]),
                     "source": "TWSE-MI_INDEX",
@@ -530,7 +584,17 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
                 }
                 has_price_action = True
 
-            rev = revenue_by_id.get(r["stock_id"])
+                if q and q["trade_date"] == pa["trade_date"] and q["close"] is not None and pa["close"] is not None:
+                    if abs(q["close"] - pa["close"]) > 0.01:
+                        inconsistent.append({
+                            "stock_id": sid,
+                            "stock_name": entry["name"],
+                            "trade_date": _iso(pa["trade_date"]),
+                            "stock_quote_close": q["close"],
+                            "price_action_close": pa["close"],
+                            "reason": "stock_quote 與 stock_price_action 同日收盤價不一致",
+                        })
+
             if rev:
                 momentum = {
                     "period": rev["period"],
@@ -540,33 +604,21 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
                     "revenue_mom_pct": rev["revenue_mom_pct"],
                     "revenue_yoy_pct": rev["revenue_yoy_pct"],
                 }
-                # IMP-3:歷史不足 MIN_HISTORY_MONTHS 期時,streak 一定等於現有期數本身
-                # (例如資料庫剛起步只有 1 期,streak 必然是 1),是「資料不足」而非
-                # 「真的只連續這麼多期」,寧可回傳 null + 註記,也不要輸出誤導性數字。
-                history_count = revenue_history_count(conn, r["stock_id"])
+                history_count = revenue_history_count(conn, sid, max_period=max_rev_period)
                 if history_count < MIN_HISTORY_MONTHS:
                     momentum["yoy_streak_months"] = None
                     momentum["yoy_streak_direction"] = None
                     momentum["streak_note"] = f"history_insufficient({history_count}/{MIN_HISTORY_MONTHS})"
                 else:
-                    streak_rows = revenue_streak(conn, r["stock_id"], 6)
-                    if streak_rows:
-                        signs = ["正" if v > 0 else "負" for _, v in streak_rows]
-                        streak_months = 1
-                        for s in signs[1:]:
-                            if s != signs[0]:
-                                break
-                            streak_months += 1
-                        momentum["yoy_streak_months"] = streak_months
-                        momentum["yoy_streak_direction"] = signs[0]
+                    streak_rows = revenue_streak(conn, sid, 6, max_period=max_rev_period)
+                    streak_months, direction = count_streak(streak_rows, "正", "負")
+                    momentum["yoy_streak_months"] = streak_months
+                    momentum["yoy_streak_direction"] = direction
                 entry["revenue_momentum"] = momentum
                 has_revenue_momentum = True
 
-            fin = financial_by_id.get(r["stock_id"])
             if fin:
-                # 頂層數字是 period 那一季的單季值;TWSE 原始的年初至今累計值放 ytd,
-                # 不能掛在「2026Q3」底下讓人當成單季解讀。
-                single = single_quarter_income(conn, r["stock_id"], fin["period"])
+                single = single_quarter_income(conn, sid, fin["period"])
                 year, quarter = fin["period"][:4], fin["period"][4:]
                 entry["gross_margin"] = {
                     "period": fin["period"],
@@ -586,7 +638,6 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
                 }
                 has_gross_margin = True
 
-            bs = balance_sheet_by_id.get(r["stock_id"])
             if bs:
                 entry["balance_sheet"] = {
                     "period": bs["period"],
@@ -599,45 +650,55 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
                     "book_value_per_share": bs["book_value_per_share"],
                 }
                 has_balance_sheet = True
-                _check_quarter(stale, "balance_sheet", bs, today_str, "負債比率/每股淨值可能已過期")
+                _check_quarter(stale, "balance_sheet", bs, effective_date, "負債比率/每股淨值可能已過期")
 
-            river = pe_river(conn, r["stock_id"])
+            if fin and bs and fin["period"] != bs["period"]:
+                inconsistent.append({
+                    "stock_id": sid,
+                    "stock_name": entry["name"],
+                    "financial_income_period": fin["period"],
+                    "balance_sheet_period": bs["period"],
+                    "reason": "損益表(financial_income)與資產負債表(balance_sheet)最新期別不同步",
+                })
+
             if river:
                 river = dict(river)
-                river["note"] = ("自建歷史資料庫統計,非官方河流圖;樣本數 < 60 天時"
-                                  "百分位不具參考意義") if river["sample_days"] < 60 else \
-                                 "自建歷史資料庫統計,非官方河流圖"
-                # IMP-5:trailing EPS 分母來自哪一季財報、下次何時換血——財報申報後
-                # EPS 分母跳點會讓百分位驟變,讀取方需要這個標註才能分辨「變便宜」
-                # 是分母換血還是真的市場重估(見 balance_sheet.py 的申報截止日邏輯)。
+                river["note"] = (
+                    "自建歷史資料庫統計,非官方河流圖;樣本數 < 60 天時百分位不具參考意義"
+                    if river["sample_days"] < 60
+                    else "自建歷史資料庫統計,非官方河流圖"
+                )
                 river["eps_basis"] = "trailing_4q_reported"
                 river["latest_quarter_included"] = fin["period"] if fin else None
                 river["next_rebase_expected"] = _next_rebase_expected(fin["period"]) if fin else None
                 entry["pe_river"] = river
                 has_pe_river = True
 
-                # IMP-6:一致性檢查——這個 bug(gross_margin.period 跟 pe_river 對不上)
-                # 已經在重構時悄悄回歸過好幾次,兩邊理論上一定來自同一筆 fin,用明確
-                # 檢查取代「兩處各自寫一次剛好一樣」的隱性假設,未來再改壞會直接在
-                # data_quality.inconsistent 現形,不會等到人工比對才發現。
                 if fin:
                     gm_period = entry.get("gross_margin", {}).get("period")
                     if gm_period != river["latest_quarter_included"]:
                         inconsistent.append({
-                            "stock_id": r["stock_id"],
-                            "stock_name": r["stock_name"],
+                            "stock_id": sid,
+                            "stock_name": entry["name"],
                             "gross_margin_period": gm_period,
                             "pe_river_latest_quarter_included": river["latest_quarter_included"],
                             "reason": "gross_margin.period 與 pe_river.latest_quarter_included "
                                       "本應同源卻不同,export_json.py 的計算邏輯有誤",
                         })
-                    _check_quarter(stale, "financial_income", fin, today_str,
-                                   "gross_margin/pe_river 用的 trailing EPS 分母可能已過期")
+                    _check_quarter(
+                        stale, "financial_income", fin, effective_date,
+                        "gross_margin/pe_river 用的 trailing EPS 分母可能已過期",
+                    )
 
-            watchlist.append(entry)
-        if watchlist:
-            result["watchlist"] = watchlist
+            watchlist_out.append(entry)
+
+        if watchlist_out:
+            result["watchlist"] = watchlist_out
             verified.append("watchlist")
+            if has_stock_chip:
+                _add_stale(stale, "stock_chip", stock_latest, anchor, "TWSE T86 更新延遲")
+            if has_quote:
+                _add_stale(stale, "stock_quote", quote_latest, anchor, "TWSE BWIBBU_d 更新延遲")
             if has_revenue_momentum:
                 verified.append("watchlist[].revenue_momentum")
             if has_gross_margin:
@@ -646,6 +707,7 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
                 verified.append("watchlist[].pe_river")
             if has_price_action:
                 verified.append("watchlist[].price_action")
+                _add_stale(stale, "stock_price_action", price_latest, anchor, "TWSE MI_INDEX 更新延遲")
             if has_balance_sheet:
                 verified.append("watchlist[].balance_sheet")
             if has_margin_balance:
@@ -659,15 +721,18 @@ def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
                 _add_stale(stale, "holder_distribution", holder_latest, anchor, "TDCC 週更")
 
     result["data_quality"] = {
-        "verified": verified, "stale": stale, "unavailable": unavailable, "inconsistent": inconsistent,
+        "verified": verified,
+        "stale": stale,
+        "unavailable": unavailable,
+        "inconsistent": inconsistent,
     }
 
     conn.close()
     return result
 
 
-def export_weekly_scan(db_path, out_path, date_str=None, fetch_errors=None):
-    data = build_weekly_scan(db_path, date_str, fetch_errors)
+def export_weekly_scan(db_path, out_path, date_str=None, fetch_errors=None, watchlist=None):
+    data = build_weekly_scan(db_path, date_str, fetch_errors, watchlist=watchlist)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     return out_path

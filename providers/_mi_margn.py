@@ -1,8 +1,11 @@
-import requests
-
-HEADERS = {"User-Agent": "Mozilla/5.0"}
+from core.http import get_json
 
 _cache = {}
+
+
+def clear_cache():
+    """清除 MI_MARGN 快取(供測試或長駐執行重置用)。"""
+    _cache.clear()
 
 
 def fetch_mi_margn(date_str):
@@ -11,8 +14,9 @@ def fetch_mi_margn(date_str):
     這裡按 date_str 快取,確保同一次執行同一天只打一次 API,不重複發送請求。
     """
     if date_str not in _cache:
-        url = f"https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?response=json&date={date_str}&selectType=ALL"
-        r = requests.get(url, headers=HEADERS, timeout=20)
-        r.encoding = "utf-8"
-        _cache[date_str] = r.json()
+        url = (
+            f"https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN"
+            f"?response=json&date={date_str}&selectType=ALL"
+        )
+        _cache[date_str] = get_json(url, timeout=20)
     return _cache[date_str]

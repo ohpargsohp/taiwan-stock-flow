@@ -182,8 +182,11 @@ config.py             路徑等共用設定,從 watchlist.py 匯入 WATCHLIST �
 watchlist.py          觀察名單(個人資料,已列入 .gitignore,不進版控;複製 watchlist.example.py 建立)
 core/
   base.py             DataProvider 抽象基底類別
+  http.py             共用 HTTP Session(自動重試/退避、raise_for_status)、TW_TZ 時區與顯式 truststore 初始化
+  parsers.py          共用數值/民國日期安全解析與 TWSE fields 表頭名稱索引
+  logging_setup.py    統一 logging 格式與自動輪替檔案日誌
   registry.py         自動掃描 providers/ 底下的模組並實例化
-  storage.py          SQLite 存取(建表、upsert、schema 變更時自動搬遷舊資料)
+  storage.py          SQLite 存取(建表、upsert、欄位/主鍵變更時原子搬遷舊資料)
   analysis.py         籌碼分析(自營商連續方向、營收動能連續月數、PE河流圖百分位、千張大戶佔比連續週數)
   calendar.py         交易日曆:is_trading_day 依 TWSE 官方休市公告 + 臺北市天然災害停班公告判斷是否為交易日;
                       trading_days_between/previous_trading_day 用交易日曆算落後天數與前一交易日

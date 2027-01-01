@@ -12,9 +12,21 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import config
-from core.analysis import dealer_streak, holder_pct_streak, pe_river, revenue_streak
+from core.analysis import (
+    MIN_HISTORY_MONTHS,
+    MIN_HISTORY_WEEKS,
+    count_streak,
+    dealer_streak,
+    holder_history_count,
+    holder_pct_streak,
+    pe_river,
+    revenue_history_count,
+    revenue_streak,
+)
 from core.calendar import is_trading_day, previous_trading_day
 from core.export_json import export_weekly_scan
+from core.http import TW_TZ, init_ssl
+from core.logging_setup import setup_logging
 from core.mailer import send_report
 from core.registry import load_providers
 from core.report import export_excel
@@ -55,13 +67,18 @@ def missing_days(store, p, date_str, days):
 
 
 def catchup(store, p, date_str, days):
-    """補抓 missing_days() 列出的日期(見 core/base.py catchup_days)。"""
+    """補抓 missing_days() 列出的日期(見 core/base.py catchup_days)。
+    單一歷史日失敗時記入 p.errors 並繼續補其餘日期,不中斷整個回補。"""
     filled = []
     for d in missing_days(store, p, date_str, days):
-        rows = p.fetch(d)
-        store.upsert(p, rows)
-        if rows:
-            filled.append(d)
+        try:
+            rows = p.fetch(d)
+            store.upsert(p, rows)
+            if rows:
+                filled.append(d)
+        except Exception as e:
+            log.warning(f"{p.name} 補抓 {d} 失敗: {e}")
+            p.errors.append(f"補抓 {d} 失敗({type(e).__name__})")
         time.sleep(config.SLEEP_SEC)
     if filled:
         print(f"🔁 {p.name}: 補抓 {len(filled)} 個交易日 {min(filled)}~{max(filled)}")
@@ -69,7 +86,10 @@ def catchup(store, p, date_str, days):
 
 
 def run(date_str=None):
-    date_str = date_str or datetime.now().strftime("%Y%m%d")
+    setup_logging(getattr(config, "LOG_PATH", None))
+    init_ssl()
+
+    date_str = date_str or datetime.now(TW_TZ).strftime("%Y%m%d")
 
     trading_day = is_trading_day(date_str)
     if trading_day is False:
@@ -99,54 +119,53 @@ def run(date_str=None):
         if p.errors:
             fetch_errors[p.name] = p.errors
 
-    streak = dealer_streak(store.conn, 6)
+    streak = dealer_streak(store.conn, 6, as_of=date_str)
     if streak:
-        signs = ["買" if v > 0 else "賣" for _, v in streak]
+        signs = ["買" if v > 0 else ("賣" if v < 0 else "平") for _, v in streak]
         print(f"\n🆕 自營商(自行買賣)近{len(signs)}日:{' '.join(signs)}")
-        if len(set(signs)) == 1 and len(signs) >= 5:
-            print(f"⚠️ 連{len(signs)}日同向{signs[0]}超 = 強烈訊號")
+        streak_days, direction = count_streak(streak, "買", "賣")
+        if streak_days >= 5 and direction:
+            print(f"⚠️ 連{streak_days}日同向{direction}超 = 強烈訊號")
 
     vix_row = store.conn.execute(
-        "SELECT trade_date, vix FROM market_vix ORDER BY trade_date DESC LIMIT 1"
+        "SELECT trade_date, vix FROM market_vix WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 1",
+        (date_str,),
     ).fetchone()
     if vix_row and vix_row[1] > 35:
         print(f"🚨 VIX {vix_row[1]:.2f} > 35,市場極度恐慌")
 
+    max_rev_period = date_str[:6]
     for sid, name in config.WATCHLIST.items():
-        rev_rows = revenue_streak(store.conn, sid, 6)
-        if rev_rows:
-            signs = ["正" if v > 0 else "負" for _, v in rev_rows]
-            months = 1
-            for s in signs[1:]:
-                if s != signs[0]:
-                    break
-                months += 1
-            if months >= 3:
-                print(f"📈 {name}({sid}) 月營收YoY連續{months}個月{signs[0]}成長")
+        if revenue_history_count(store.conn, sid, max_period=max_rev_period) >= MIN_HISTORY_MONTHS:
+            rev_rows = revenue_streak(store.conn, sid, 6, max_period=max_rev_period)
+            months, direction = count_streak(rev_rows, "正", "負")
+            if months >= 3 and direction:
+                print(f"📈 {name}({sid}) 月營收YoY連續{months}個月{direction}成長")
 
-        river = pe_river(store.conn, sid)
+        river = pe_river(store.conn, sid, as_of=date_str)
         if river and river["sample_days"] >= 60:
             pct = river["percentile"]
             if pct <= 10 or pct >= 90:
                 zone = "低檔" if pct <= 10 else "高檔"
-                print(f"📊 {name}({sid}) PE {river['current_pe']} 落在自建歷史第{pct}百分位"
-                      f"({zone},樣本{river['sample_days']}天)")
+                print(
+                    f"📊 {name}({sid}) PE {river['current_pe']} 落在自建歷史第{pct}百分位"
+                    f"({zone},樣本{river['sample_days']}天)"
+                )
 
-        holder_streak = holder_pct_streak(store.conn, sid, 6)
-        if holder_streak:
-            signs = ["增" if v > 0 else "減" for _, v in holder_streak]
-            weeks = 1
-            for s in signs[1:]:
-                if s != signs[0]:
-                    break
-                weeks += 1
-            if weeks >= 3:
-                print(f"👥 {name}({sid}) 千張大戶佔比連續{weeks}週{signs[0]}")
+        if holder_history_count(store.conn, sid, as_of=date_str) >= MIN_HISTORY_WEEKS:
+            holder_rows = holder_pct_streak(store.conn, sid, 6, as_of=date_str)
+            weeks, direction = count_streak(holder_rows, "增", "減")
+            if weeks >= 3 and direction:
+                print(f"👥 {name}({sid}) 千張大戶佔比連續{weeks}週{direction}")
 
     store.close()
 
     excel_path = _with_date(config.EXCEL_PATH, date_str)
-    export_excel(config.DB_PATH, excel_path)
+    export_excel(
+        config.DB_PATH,
+        excel_path,
+        recent_days=getattr(config, "EXCEL_RECENT_DAYS", None),
+    )
     print(f"📊 報表已輸出: {excel_path}")
 
     json_path = _with_date(config.JSON_PATH, date_str)

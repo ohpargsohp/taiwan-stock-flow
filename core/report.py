@@ -100,11 +100,18 @@ COLUMN_NAMES = {
 }
 
 
-def export_excel(db_path, out_path):
-    """把資料庫裡每張表匯出成 Excel 的一個分頁,最新日期排最上面。"""
+def export_excel(db_path, out_path, recent_days=None):
+    """把資料庫裡每張表匯出成 Excel 的一個分頁,最新日期排最上面。
+
+    recent_days: 若設定(例如 90),對含 trade_date 欄位的逐日表只匯出最近 N 個交易日,
+    避免回補數年歷史後每日寄出的 Excel 附件過大;低頻表(月營收/財報/法說會)維持全量匯出。
+    """
     conn = sqlite3.connect(db_path)
-    tables = [r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+    tables = [
+        r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        )
+    ]
 
     wb = Workbook()
     wb.remove(wb.active)
@@ -112,8 +119,27 @@ def export_excel(db_path, out_path):
     for t in tables:
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({t})")]
         order_col = "trade_date" if "trade_date" in cols else (
-            "conf_date" if "conf_date" in cols else cols[0])
-        rows = conn.execute(f"SELECT * FROM {t} ORDER BY {order_col} DESC").fetchall()
+            "conf_date" if "conf_date" in cols else cols[0]
+        )
+
+        if recent_days and "trade_date" in cols:
+            recent_dates = [
+                r[0] for r in conn.execute(
+                    f"SELECT DISTINCT trade_date FROM {t} "
+                    f"ORDER BY trade_date DESC LIMIT ?",
+                    (recent_days,),
+                )
+            ]
+            if recent_dates:
+                min_date = recent_dates[-1]
+                rows = conn.execute(
+                    f"SELECT * FROM {t} WHERE trade_date >= ? ORDER BY {order_col} DESC",
+                    (min_date,),
+                ).fetchall()
+            else:
+                rows = []
+        else:
+            rows = conn.execute(f"SELECT * FROM {t} ORDER BY {order_col} DESC").fetchall()
 
         ws = wb.create_sheet(title=SHEET_NAMES.get(t, t)[:31])
         headers = [COLUMN_NAMES.get(c, c) for c in cols]

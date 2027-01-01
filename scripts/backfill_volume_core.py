@@ -20,10 +20,15 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
     sys.stdout.reconfigure(encoding="utf-8")
 
 import config
+from core.http import init_ssl
+from core.logging_setup import setup_logging
 from providers.market_index import fetch_core_volume_yi
 
 
 def main():
+    setup_logging(getattr(config, "LOG_PATH", None))
+    init_ssl()
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dates", help="只重算這些日期,YYYYMMDD 以逗號分隔")
     args = parser.parse_args()
@@ -42,13 +47,22 @@ def main():
         if new is None:
             failed.append(d)
         else:
-            conn.execute("UPDATE market_index SET volume_yi_core = ? WHERE trade_date = ?", (new, d))
+            conn.execute(
+                "UPDATE market_index SET volume_yi_core = ? WHERE trade_date = ?",
+                (new, d),
+            )
             conn.commit()
-        print(f"{d} 總額 {total:,.2f} | core {old} -> {new if new is not None else '抓取失敗,保留原值'}",
-              flush=True)
+        print(
+            f"{d} 總額 {total:,.2f} | core {old} -> "
+            f"{new if new is not None else '抓取失敗,保留原值'}",
+            flush=True,
+        )
         time.sleep(config.SLEEP_SEC)
     conn.close()
-    print(f"完成:重算 {len(rows) - len(failed)} 天" + (f",失敗 {len(failed)} 天:{','.join(failed)}" if failed else ""))
+    print(
+        f"完成:重算 {len(rows) - len(failed)} 天"
+        + (f",失敗 {len(failed)} 天:{','.join(failed)}" if failed else "")
+    )
 
 
 if __name__ == "__main__":

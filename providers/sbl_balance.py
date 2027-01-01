@@ -1,25 +1,16 @@
 import logging
 
-import requests
-
 import config
 from core.base import DataProvider
+from core.http import get_json
+from core.parsers import field_index, to_num
 
 log = logging.getLogger(__name__)
-HEADERS = {"User-Agent": "Mozilla/5.0"}
-
-
-def _to_num(s):
-    return float(str(s).replace(",", "").strip() or 0)
 
 
 class SblBalanceProvider(DataProvider):
     """個股借券賣出餘額(TWT93U),僅取 config.WATCHLIST 內的股票。
-    這支 API 回傳的表其實是「融券借券賣出餘額」,同一列前半段(idx2~7)是融券
-    (跟 providers/margin_balance.py 的 MI_MARGN 融券欄位是兩個不同資料源,
-    數字不會完全一樣),後半段(idx8~13)才是借券賣出——這支只取後半段。
-    借券賣出是法人/大戶常用的放空管道,餘額異常放大可視為潛在賣壓訊號。
-    單位為「股」,不是「張」(TWSE 回應 hints 已標明)。"""
+    同一列前半段是融券,後半段才是借券賣出——這支只取後半段,單位為「股」。"""
 
     name = "sbl_balance"
     pk = ["trade_date", "stock_id"]
@@ -36,29 +27,28 @@ class SblBalanceProvider(DataProvider):
 
     def fetch(self, date_str):
         url = f"https://www.twse.com.tw/rwd/zh/marginTrading/TWT93U?date={date_str}&response=json"
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=20)
-            r.encoding = "utf-8"
-            j = r.json()
-        except (requests.RequestException, ValueError) as e:
-            log.warning(f"{date_str} 借券賣出餘額抓取失敗: {e}")
-            return []
-
+        j = get_json(url, timeout=20)
         if j.get("stat") != "OK":
             log.warning(f"{date_str} 借券賣出餘額無資料(可能休市)")
             return []
 
-        # fields = [代號,名稱,前日餘額,賣出,買進,現券,今日餘額,次一營業日限額(以上為融券),
-        #           前日餘額,當日賣出,當日還券,當日調整,當日餘額,次一營業日可限額(以上為借券賣出),備註]
+        fields = j.get("fields") or []
+        id_idx = field_index(fields, "股票代號", "證券代號", "代號", fallback=0)
+        # TWT93U 有兩個「前日餘額」:第 0 個是融券,第 1 個是借券賣出
+        prev_idx = field_index(fields, "前日餘額", occurrence=1, fallback=8)
+        sell_idx = field_index(fields, "當日賣出", fallback=9)
+        ret_idx = field_index(fields, "當日還券", fallback=10)
+        bal_idx = field_index(fields, "當日餘額", fallback=12)
+
         out = []
-        for row in j.get("data", []):
-            sid = row[0].strip()
+        for row in j.get("data") or []:
+            sid = str(row[id_idx]).strip()
             if sid not in config.WATCHLIST:
                 continue
-            sbl_prev, sbl_sell, sbl_return, sbl_bal = (
-                int(_to_num(row[8])), int(_to_num(row[9])),
-                int(_to_num(row[10])), int(_to_num(row[12])),
-            )
+            sbl_prev = int(to_num(row[prev_idx]))
+            sbl_sell = int(to_num(row[sell_idx]))
+            sbl_return = int(to_num(row[ret_idx]))
+            sbl_bal = int(to_num(row[bal_idx]))
             out.append({
                 "trade_date": date_str,
                 "stock_id": sid,

@@ -2,13 +2,10 @@ import logging
 
 import config
 from core.base import DataProvider
+from core.parsers import field_index, to_num
 from providers._mi_margn import fetch_mi_margn
 
 log = logging.getLogger(__name__)
-
-
-def _to_num(s):
-    return float(str(s).replace(",", "").strip() or 0)
 
 
 class MarginBalanceProvider(DataProvider):
@@ -34,14 +31,21 @@ class MarginBalanceProvider(DataProvider):
             log.warning(f"{date_str} 融資融券無資料(可能休市)")
             return []
 
-        # tables[1] 欄位:代號,名稱,融資(買進,賣出,現金償還,前日餘額,今日餘額,限額),
-        #                    融券(買進,賣出,現券償還,前日餘額,今日餘額,限額),資券互抵,註記
+        table = j["tables"][1]
+        fields = table.get("fields") or []
+        id_idx = field_index(fields, "代號", "股票代號", "證券代號", fallback=0)
+        # tables[1] 有兩組「前日餘額/今日餘額」:第 0 組是融資,第 1 組是融券
+        m_prev_idx = field_index(fields, "前日餘額", occurrence=0, fallback=5)
+        m_bal_idx = field_index(fields, "今日餘額", occurrence=0, fallback=6)
+        s_prev_idx = field_index(fields, "前日餘額", occurrence=1, fallback=11)
+        s_bal_idx = field_index(fields, "今日餘額", occurrence=1, fallback=12)
+
         out = []
-        for row in j["tables"][1]["data"]:
-            sid = row[0].strip()
+        for row in table.get("data") or []:
+            sid = str(row[id_idx]).strip()
             if sid in config.WATCHLIST:
-                margin_prev, margin_bal = int(_to_num(row[5])), int(_to_num(row[6]))
-                short_prev, short_bal = int(_to_num(row[11])), int(_to_num(row[12]))
+                margin_prev, margin_bal = int(to_num(row[m_prev_idx])), int(to_num(row[m_bal_idx]))
+                short_prev, short_bal = int(to_num(row[s_prev_idx])), int(to_num(row[s_bal_idx]))
                 out.append({
                     "trade_date": date_str,
                     "stock_id": sid,

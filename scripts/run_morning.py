@@ -24,12 +24,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import config
 from core.calendar import previous_trading_day
+from core.http import TW_TZ, init_ssl
+from core.logging_setup import setup_logging
 from main import run
 
 
 def run_morning():
-    today_str = datetime.now().strftime("%Y%m%d")
+    setup_logging(getattr(config, "LOG_PATH", None))
+    init_ssl()
+    today_str = datetime.now(TW_TZ).strftime("%Y%m%d")
     target = previous_trading_day(today_str)
     if target is None:
         print(f"⚠️ 無法判斷 {today_str} 的前一交易日(交易日曆無法判斷),本次早盤定稿跳過")

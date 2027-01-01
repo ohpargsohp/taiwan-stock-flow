@@ -45,7 +45,7 @@ copy watchlist.example.py watchlist.py  # Windows
 
 再編輯 `watchlist.py` 填入自己想追蹤的股票代號,細節見下方「設定」一節。
 
-**(選用)設定寄信與 VIX**:在專案根目錄建立 `.env`(已列入 `.gitignore`,不會進版控):
+**(選用)設定寄信與 VIX**:複製 `.env.example` 成 `.env`(已列入 `.gitignore`,不會進版控)並填入設定:
 
 ```env
 SENDER_EMAIL=you@gmail.com
@@ -174,8 +174,16 @@ for row in conn.execute('SELECT * FROM stock_chip ORDER BY trade_date DESC LIMIT
 
 其餘設定編輯 `config.py`:
 
-- `DB_PATH` / `EXCEL_PATH` / `JSON_PATH`:輸出檔案路徑
+- `DB_PATH` / `EXCEL_PATH` / `JSON_PATH` / `LOG_PATH`:輸出與日誌檔案路徑
 - `SLEEP_SEC`:每個 provider 抓取後的間隔秒數,避免對 API 過於頻繁請求
+- `EXCEL_RECENT_DAYS`:每日匯出 Excel 時,逐日表僅保留最近 N 個交易日(預設 `90`,設為 `None` 則匯出全部歷史)
+
+## 測試
+
+```bash
+pip install -r requirements-dev.txt
+pytest -v
+```
 
 收件地址 `EMAIL_TO` 與 `FRED_API_KEY` 放在 `.env`(見上方「安裝」),不放進 `config.py`,避免個人信箱與金鑰進版控。
 

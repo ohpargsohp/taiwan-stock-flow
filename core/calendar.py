@@ -5,8 +5,10 @@ from datetime import datetime, timedelta
 
 import requests
 
+from core.http import get_json, get_response
+from core.parsers import roc_to_ymd
+
 log = logging.getLogger(__name__)
-HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 _holidays = {}             # {年度: 休市日 set};該年度查不到時是空 set
 _typhoon_closures = None   # None = 尚未載入;內容是「臺北市已確定停止上班」的日期(YYYYMMDD)set
@@ -21,20 +23,21 @@ _SUMMARY_RE = re.compile(r"^\[停班停課通知\](?:臺北市|台北市)[:：](
 _MD_RE = re.compile(r"(\d{1,2})/(\d{1,2})")
 
 
-def _roc_to_ymd(roc_date):
-    """'1150101' -> '20260101'"""
-    return f"{int(roc_date[:-4]) + 1911:04d}{roc_date[-4:-2]}{roc_date[-2:]}"
+def reset_cache():
+    """清除模組層級快取(主要供測試或跨日長駐程序重置用)。"""
+    global _typhoon_closures
+    _holidays.clear()
+    _typhoon_closures = None
 
 
 def _fetch_holidays_rwd(year):
     """主要來源:證交所網站的休市日期查詢,可用 date 參數指定年度。
     查詢尚未公告的年度時會回 stat=OK 但 data 是空的。"""
-    r = requests.get(
+    j = get_json(
         f"https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json&date={year}0101",
-        headers=HEADERS, timeout=20,
+        timeout=20,
     )
-    j = r.json()
-    if j.get("stat") != "OK" and j.get("stat") != "ok":
+    if j.get("stat") not in ("OK", "ok"):
         return []
     return [(row[0].replace("-", ""), row[1]) for row in j.get("data") or []]
 
@@ -42,11 +45,16 @@ def _fetch_holidays_rwd(year):
 def _fetch_holidays_openapi(year):
     """備援來源:OpenAPI 沒有年度參數,只回傳「最新公告」的那一個年度——次年度日曆
     一公告(約 11 月中)就整份換成次年度,當年度剩下的日子全部查不到,所以不能當主要來源。"""
-    r = requests.get(
+    rows = get_json(
         "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
-        headers=HEADERS, timeout=20,
+        timeout=20,
     )
-    return [(_roc_to_ymd(row["Date"]), row.get("Name", "")) for row in r.json()]
+    out = []
+    for row in rows:
+        ymd = roc_to_ymd(row.get("Date"))
+        if ymd:
+            out.append((ymd, row.get("Name", "")))
+    return out
 
 
 def _load_holidays(year):
@@ -83,9 +91,8 @@ def _load_typhoon_closures():
     天然災害發生時才會有內容,每次執行照樣打一次 API 不會有額外負擔。
 
     只採信「明確寫停止上班」的公告,排除「已達停止上班及上課標準」這種預告性質
-    的用語(可能還會變動,不是正式決定)。目前只解析摘要裡明確寫出的「M/D」日期,
-    「今天」「明天」這種相對日期描述的公告不解析(寧可漏判,不要因為誤判日期
-    而錯殺一個正常交易日)。
+    的用語(可能還會變動,不是正式決定)。解析摘要裡所有明確寫出的「M/D」日期
+    (例如連續兩天颱風假 '7/24、7/25停止上班'),「今天」「明天」等相對日期不解析。
     """
     global _typhoon_closures
     if _typhoon_closures is not None:
@@ -93,7 +100,7 @@ def _load_typhoon_closures():
 
     _typhoon_closures = set()
     try:
-        r = requests.get(TYPHOON_FEED_URL, headers=HEADERS, timeout=20)
+        r = get_response(TYPHOON_FEED_URL, timeout=20)
         root = ET.fromstring(r.content)
     except (requests.RequestException, ET.ParseError) as e:
         log.warning(f"停班停課(天然災害)公告抓取失敗,本次執行不納入判斷: {e}")
@@ -102,7 +109,7 @@ def _load_typhoon_closures():
     for entry in root.findall("atom:entry", _ATOM_NS):
         summary_el = entry.find("atom:summary", _ATOM_NS)
         updated_el = entry.find("atom:updated", _ATOM_NS)
-        if summary_el is None or summary_el.text is None or updated_el is None:
+        if summary_el is None or summary_el.text is None or updated_el is None or not updated_el.text:
             continue
 
         m = _SUMMARY_RE.match(summary_el.text.strip())
@@ -112,12 +119,19 @@ def _load_typhoon_closures():
         if "停止上班" not in rest or "已達" in rest:
             continue
 
-        date_m = _MD_RE.search(rest)
-        if not date_m:
+        matches = _MD_RE.findall(rest)
+        if not matches:
             continue
-        year = updated_el.text[:4]
-        month, day = int(date_m.group(1)), int(date_m.group(2))
-        _typhoon_closures.add(f"{year}{month:02d}{day:02d}")
+        try:
+            updated_year = int(updated_el.text[:4])
+            updated_month = int(updated_el.text[5:7])
+        except (ValueError, IndexError):
+            continue
+
+        for m_str, d_str in matches:
+            month, day = int(m_str), int(d_str)
+            year = updated_year + 1 if (updated_month == 12 and month == 1) else updated_year
+            _typhoon_closures.add(f"{year:04d}{month:02d}{day:02d}")
     return _typhoon_closures
 
 
@@ -130,10 +144,6 @@ def is_trading_day(date_str):
       或臺北市政府已確定公告天然災害停止上班(見 _load_typhoon_closures)
     - None:TWSE 尚未公告該年度的休市日曆(次年度約 11 月中公告),
       或兩個來源都抓取失敗——這兩種情況都代表「現在不知道」,不是「有交易」也不是「休市」。
-
-    天然災害停班的判斷只會把 True 改判成 False,不會影響 None 的判定——就算
-    停班公告 feed 本身抓取失敗,也只是「這次沒查到停班」,不會連累原本靠年度
-    休市日曆就能確定的結果退化成無法判斷。
     """
     d = datetime.strptime(date_str, "%Y%m%d").date()
     if d.weekday() >= 5:  # 週六=5,週日=6,不用查日曆就能確定
@@ -154,9 +164,7 @@ def trading_days_between(start_str, end_str):
     週五的資料在週一被讀取時 lag_days 應該是 1,不是實際經過的 3 個日曆天。
 
     is_trading_day() 回傳 None(無法判斷)的平日視為交易日計入:日曆失效時寧可高估
-    落後天數。若不計入,lag 會變成 0,過期資料反而被當成最新的列入 verified
-    (2026-11-12 起就這樣發生過,融資/借券停更 20 幾個交易日卻毫無標記)。
-    end_str <= start_str 時視為沒有落後,回傳 0。
+    落後天數,避免過期檢查跟著失效。end_str <= start_str 時回傳 0。
     """
     start = datetime.strptime(start_str, "%Y%m%d").date()
     end = datetime.strptime(end_str, "%Y%m%d").date()
@@ -174,14 +182,13 @@ def trading_days_between(start_str, end_str):
 
 def previous_trading_day(date_str):
     """從 date_str(YYYYMMDD)往回找最近一個交易日(不含 date_str 當天自己)。
-    用於早盤定稿排程(IMP-2):08:30 執行時,前一交易日才是「昨晚可能還沒收到
-    T+1 資料」的那個交易日,週一執行時會正確回補上週五而非週日。
+    用於早盤定稿排程(IMP-2)與止跌相鄰檢查。
 
-    最多回溯 10 天(足夠涵蓋連假);若途中遇到 is_trading_day() 回傳 None
-    (無法判斷),保守地直接回傳 None,不亂猜。
+    最多回溯 25 天(足夠涵蓋農曆春節 + 結算交割日 + 週末超過 10 天的最長連假);
+    若途中遇到 is_trading_day() 回傳 None(無法判斷),保守地直接回傳 None,不亂猜。
     """
     d = datetime.strptime(date_str, "%Y%m%d").date()
-    for _ in range(10):
+    for _ in range(25):
         d -= timedelta(days=1)
         ds = d.strftime("%Y%m%d")
         result = is_trading_day(ds)

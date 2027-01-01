@@ -10,23 +10,45 @@ class Storage:
     def ensure_table(self, p):
         cols = ", ".join(f"{k} {v}" for k, v in p.schema.items())
         pk = ", ".join(p.pk)
-        existing_cols = [r[1] for r in self.conn.execute(f"PRAGMA table_info({p.name})")]
-        if existing_cols and set(p.schema.keys()) - set(existing_cols):
-            # provider 的 schema/pk 改了(例如新增欄位),既有表結構跟不上——
-            # SQLite 不能直接改 PRIMARY KEY,用「建新表、搬舊資料、換名」升級。
-            # 新欄位在舊資料上補 NULL,不用假資料填充。
+        info = self.conn.execute(f"PRAGMA table_info({p.name})").fetchall()
+        existing_cols = [r[1] for r in info]
+        existing_pk = [
+            r[1] for r in sorted((r for r in info if r[5] > 0), key=lambda r: r[5])
+        ]
+
+        needs_migration = bool(existing_cols) and (
+            set(p.schema.keys()) != set(existing_cols) or existing_pk != list(p.pk)
+        )
+        if needs_migration:
+            # provider 的欄位(新增/刪除)或主鍵改了,既有表結構跟不上——
+            # 用「建暫存新表 -> 搬舊資料 -> 刪舊表 -> 換名」在交易內原子升級,
+            # 中途失敗時回滾,不會毀損原表或殘留 *_old。
             shared = [k for k in p.schema if k in existing_cols]
-            self.conn.execute(f"ALTER TABLE {p.name} RENAME TO {p.name}_old")
-            self.conn.execute(
-                f"CREATE TABLE {p.name} ({cols}, PRIMARY KEY ({pk}))")
-            self.conn.execute(
-                f"INSERT INTO {p.name} ({','.join(shared)}) "
-                f"SELECT {','.join(shared)} FROM {p.name}_old")
-            self.conn.execute(f"DROP TABLE {p.name}_old")
-            self.conn.commit()
+            tmp = f"{p.name}__migrating"
+            try:
+                self.conn.execute(f"DROP TABLE IF EXISTS {tmp}")
+                self.conn.execute(
+                    f"CREATE TABLE {tmp} ({cols}, PRIMARY KEY ({pk}))"
+                )
+                if shared:
+                    shared_sql = ",".join(shared)
+                    self.conn.execute(
+                        f"INSERT INTO {tmp} ({shared_sql}) "
+                        f"SELECT {shared_sql} FROM {p.name}"
+                    )
+                self.conn.execute(f"DROP TABLE {p.name}")
+                self.conn.execute(f"ALTER TABLE {tmp} RENAME TO {p.name}")
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                self.conn.execute(f"DROP TABLE IF EXISTS {tmp}")
+                self.conn.commit()
+                raise
             return
+
         self.conn.execute(
-            f"CREATE TABLE IF NOT EXISTS {p.name} ({cols}, PRIMARY KEY ({pk}))")
+            f"CREATE TABLE IF NOT EXISTS {p.name} ({cols}, PRIMARY KEY ({pk}))"
+        )
         self.conn.commit()
 
     def upsert(self, p, rows):
@@ -34,10 +56,16 @@ class Storage:
             return
         keys = list(p.schema.keys())
         ph = ",".join("?" * len(keys))
-        updates = ",".join(f"{k}=excluded.{k}" for k in keys if k not in p.pk)
+        non_pk = [k for k in keys if k not in p.pk]
         pk = ",".join(p.pk)
-        sql = (f"INSERT INTO {p.name} ({','.join(keys)}) VALUES ({ph}) "
-               f"ON CONFLICT({pk}) DO UPDATE SET {updates}")
+        if non_pk:
+            updates = ",".join(f"{k}=excluded.{k}" for k in non_pk)
+            sql = (
+                f"INSERT INTO {p.name} ({','.join(keys)}) VALUES ({ph}) "
+                f"ON CONFLICT({pk}) DO UPDATE SET {updates}"
+            )
+        else:
+            sql = f"INSERT OR IGNORE INTO {p.name} ({','.join(keys)}) VALUES ({ph})"
         self.conn.executemany(sql, [[r.get(k) for k in keys] for r in rows])
         self.conn.commit()
 

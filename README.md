@@ -99,7 +99,7 @@ Only stocks listed on the TWSE main board are fully supported. Financial stateme
 
 ### Set up email and VIX (optional)
 
-Create a `.env` file in the project root. It is also git-ignored.
+Copy `.env.example` to `.env` in the project root and fill in the values you need (`.env` is git-ignored).
 
 ```env
 SENDER_EMAIL=you@gmail.com
@@ -247,9 +247,17 @@ for row in conn.execute("SELECT * FROM stock_chip ORDER BY trade_date DESC LIMIT
 | Where | Setting | Meaning |
 | --- | --- | --- |
 | `watchlist.py` | `WATCHLIST` | Stocks to track |
-| `config.py` | `DB_PATH`, `EXCEL_PATH`, `JSON_PATH` | Output locations. The date is added to the Excel and JSON file names |
+| `config.py` | `DB_PATH`, `EXCEL_PATH`, `JSON_PATH`, `LOG_PATH` | Output and rotating log locations. The date is added to the Excel and JSON file names |
 | `config.py` | `SLEEP_SEC` | Seconds to wait between API requests. Please keep this reasonable |
-| `.env` | Email and FRED settings | See [Set up email and VIX](#set-up-email-and-vix-optional) |
+| `config.py` | `EXCEL_RECENT_DAYS` | Number of recent trading days kept per daily sheet in Excel exports (default `90`; set `None` for full history) |
+| `.env` | Email and FRED settings | Copy `.env.example` to `.env`; see [Set up email and VIX](#set-up-email-and-vix-optional) |
+
+## Testing
+
+```bash
+pip install -r requirements-dev.txt
+pytest -v
+```
 
 ## Extending
 

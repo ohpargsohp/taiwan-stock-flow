@@ -1,21 +1,11 @@
 import logging
 
-import requests
-
 import config
 from core.base import DataProvider
+from core.http import get_json
+from core.parsers import field_index, to_num_or_none
 
 log = logging.getLogger(__name__)
-HEADERS = {"User-Agent": "Mozilla/5.0"}
-
-
-def _to_num_or_none(s):
-    if s is None:
-        return None
-    s = str(s).replace(",", "").strip()
-    if s in ("", "-"):
-        return None
-    return float(s)
 
 
 class StockQuoteProvider(DataProvider):
@@ -35,26 +25,34 @@ class StockQuoteProvider(DataProvider):
     }
 
     def fetch(self, date_str):
-        url = f"https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d?response=json&date={date_str}&selectType=ALL"
-        r = requests.get(url, headers=HEADERS, timeout=20)
-        r.encoding = "utf-8"
-        j = r.json()
+        url = (
+            f"https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d"
+            f"?response=json&date={date_str}&selectType=ALL"
+        )
+        j = get_json(url, timeout=20)
         if j.get("stat") != "OK" or not j.get("data"):
             log.warning(f"{date_str} 個股股價/本益比無資料(可能休市)")
             return []
 
+        fields = j.get("fields") or []
+        id_idx = field_index(fields, "證券代號", "股票代號", fallback=0)
+        close_idx = field_index(fields, "收盤價", fallback=2)
+        yield_idx = field_index(fields, "殖利率(%)", contains=("殖利率",), fallback=3)
+        pe_idx = field_index(fields, "本益比", fallback=5)
+        pb_idx = field_index(fields, "股價淨值比", fallback=6)
+
         out = []
         for row in j["data"]:
-            sid = row[0].strip()
+            sid = str(row[id_idx]).strip()
             if sid in config.WATCHLIST:
                 out.append({
                     "trade_date": date_str,
                     "stock_id": sid,
                     "stock_name": config.WATCHLIST[sid],
-                    "close": _to_num_or_none(row[2]),
-                    "dividend_yield": _to_num_or_none(row[3]),
-                    "pe": _to_num_or_none(row[5]),
-                    "pb": _to_num_or_none(row[6]),
+                    "close": to_num_or_none(row[close_idx]),
+                    "dividend_yield": to_num_or_none(row[yield_idx]),
+                    "pe": to_num_or_none(row[pe_idx]),
+                    "pb": to_num_or_none(row[pb_idx]),
                 })
         return out
 
