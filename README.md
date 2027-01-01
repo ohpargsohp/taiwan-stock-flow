@@ -10,42 +10,9 @@ Daily Taiwan stock market positioning & chip-flow tracker. Collects institutiona
 
 > Console messages, Excel headers, and JSON notes are in Traditional Chinese; JSON keys and database columns are in English. For deep design details and API quirks, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Architecture
+## How It Works
 
-```mermaid
-flowchart LR
-    subgraph Sources["Official Public Sources"]
-        TWSE["TWSE & OpenAPI<br/>Flows · Margin · SBL · Price · Financials"]
-        TAIFEX["TAIFEX<br/>Futures OI (T+1)"]
-        TDCC["TDCC<br/>1,000-lot Holders (Weekly)"]
-        MOPS["MOPS & FRED & NCDR<br/>IR Dates · VIX · Typhoon"]
-    end
-
-    subgraph Core["Ingestion & Storage"]
-        HTTP["core/http.py & parsers.py<br/>Retry · TLS · Header Mapping"]
-        PROV["providers/ (15 Plugins)<br/>Auto-discovered · Catch-up"]
-        DB[("SQLite<br/>data/chip.db")]
-    end
-
-    subgraph Engine["Signals & Quality Guards"]
-        CAL["core/calendar.py<br/>TWSE Holidays + Typhoon"]
-        ANA["core/analysis.py<br/>Streaks · PE River · Stop-Decline"]
-    end
-
-    subgraph Outputs["Outputs"]
-        XLSX["Excel Workbook<br/>(recent 90d daily)"]
-        JSON["AI-Ready JSON<br/>(verified / stale / unavailable)"]
-        MAIL["Gmail Report<br/>(optional)"]
-    end
-
-    Sources --> HTTP --> PROV --> DB
-    DB --> ANA --> JSON
-    CAL --> PROV
-    CAL --> JSON
-    DB --> XLSX
-    XLSX --> MAIL
-    JSON --> MAIL
-```
+![How taiwan-stock-flow works](docs/images/workflow.svg)
 
 ## Key Highlights
 
@@ -89,23 +56,7 @@ pip install -r requirements.txt
 
 Some official feeds publish late at night (margin/SBL ~21:00) or T+1 (TAIFEX futures OI, FRED VIX). Running twice daily produces a complete record automatically:
 
-```mermaid
-sequenceDiagram
-    participant Cron as OS Scheduler (UTC+8)
-    participant App as main.py / run_morning.py
-    participant API as Official APIs
-    participant Out as JSON & Excel
-
-    Cron->>App: 20:00 Evening Run (main.py)
-    App->>API: Fetch same-day flows, index, quotes, OHLCV
-    API-->>App: Margin/SBL & T+1 feeds not yet published
-    App->>Out: Write revision="draft" (late sources in data_quality.stale)
-
-    Cron->>App: 08:30 Next-Day Morning Run (scripts/run_morning.py)
-    App->>App: Resolve previous_trading_day() via TWSE calendar
-    App->>API: Catch-up margin/SBL + fetch T+1 Futures OI & VIX
-    App->>Out: Rewrite same date as revision="final" + email report
-```
+![Dual-schedule draft to final workflow](docs/images/schedule.svg)
 
 | OS | Evening (`20:00`, `draft`) | Morning (`08:30`, `final`) |
 | --- | --- | --- |

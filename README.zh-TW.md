@@ -10,42 +10,9 @@
 
 > 內部設計原理、官方 API 怪癖與新增資料源教學請見 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
-## 系統架構
+## 運作流程
 
-```mermaid
-flowchart LR
-    subgraph Sources["官方公開資料源"]
-        TWSE["TWSE & OpenAPI<br/>法人 · 資券 · 借券 · 價量 · 財報"]
-        TAIFEX["TAIFEX<br/>三大法人期貨未平倉 (T+1)"]
-        TDCC["TDCC<br/>集保千張大戶 (週更)"]
-        MOPS["MOPS · FRED · NCDR<br/>法說會 · VIX · 颱風假"]
-    end
-
-    subgraph Core["擷取與儲存層"]
-        HTTP["core/http.py & parsers.py<br/>重試退避 · TLS · 表頭對應"]
-        PROV["providers/ (15 支外掛)<br/>自動掃描 · 斷點補抓"]
-        DB[("SQLite<br/>data/chip.db")]
-    end
-
-    subgraph Engine["分析與品質防護"]
-        CAL["core/calendar.py<br/>TWSE 休市日 + 臺北市颱風假"]
-        ANA["core/analysis.py<br/>連續訊號 · PE 河流 · 止跌閘門"]
-    end
-
-    subgraph Outputs["報表輸出"]
-        XLSX["Excel 報表<br/>(逐日表預設近 90 日)"]
-        JSON["AI 判讀用 JSON<br/>(verified / stale / unavailable)"]
-        MAIL["Gmail 寄送<br/>(選用)"]
-    end
-
-    Sources --> HTTP --> PROV --> DB
-    DB --> ANA --> JSON
-    CAL --> PROV
-    CAL --> JSON
-    DB --> XLSX
-    XLSX --> MAIL
-    JSON --> MAIL
-```
+![每日運作流程總覽](docs/images/workflow-zh.svg)
 
 ## 核心特色
 
@@ -89,23 +56,7 @@ pip install -r requirements.txt
 
 因資券／借券約 21:00 後公布，期貨未平倉與 VIX 屬 T+1 公布，建議搭配「晚間草稿 + 次日早盤定稿」雙排程：
 
-```mermaid
-sequenceDiagram
-    participant Cron as 系統排程 (台灣時間)
-    participant App as main.py / run_morning.py
-    participant API as 官方資料源
-    participant Out as JSON 與 Excel
-
-    Cron->>App: 20:00 晚間執行 (main.py)
-    App->>API: 抓取當日大盤、三大法人、價量與本益比
-    API-->>App: 資券/借券與 T+1 來源尚未公布
-    App->>Out: 輸出 revision="draft"(落後項記入 data_quality.stale)
-
-    Cron->>App: 次日 08:30 早盤定稿 (scripts/run_morning.py)
-    App->>App: 依交易日曆自動反推 previous_trading_day()
-    App->>API: 自動補抓資券/借券 + 抓齊 T+1 期貨未平倉與 VIX
-    App->>Out: 覆寫同日報告為 revision="final" 並寄信
-```
+![早晚雙排程運作方式](docs/images/schedule-zh.svg)
 
 | 系統 | 晚間排程（`20:00`，`draft`） | 早盤定稿（`08:30`，`final`） |
 | --- | --- | --- |
