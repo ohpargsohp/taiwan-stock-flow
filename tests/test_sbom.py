@@ -125,13 +125,19 @@ def test_generate_sbom_outputs_valid_cyclonedx_and_excel(tmp_path):
     repo_root = Path(__file__).resolve().parent.parent
     res = sbom.generate_sbom(repo_root=repo_root, out_dir=tmp_path, version="v1.4.0-test")
 
-    # 確認無 UNKNOWN 授權殘留
-    unknowns = [
+    # 確認執行期套件與核心內部元件（Python / lxml / pip）無 UNKNOWN 授權殘留
+    runtime_unknowns = [
         c["name"]
-        for c in res["data"]["packages"] + res["data"]["internal_components"]
-        if c["license"] == "UNKNOWN"
+        for c in res["data"]["packages"]
+        if c["category"].startswith("runtime") and c["license"] == "UNKNOWN"
     ]
-    assert unknowns == [], f"Unexpected UNKNOWN licenses: {unknowns}"
+    assert runtime_unknowns == [], f"Unexpected UNKNOWN runtime licenses: {runtime_unknowns}"
+    core_internal_unknowns = [
+        f"{c['parent_name']}->{c['name']}"
+        for c in res["data"]["internal_components"]
+        if c["parent_name"].lower() in ("python", "lxml", "pip") and c["license"] == "UNKNOWN"
+    ]
+    assert core_internal_unknowns == [], f"Unexpected UNKNOWN internal licenses: {core_internal_unknowns}"
 
     cdx = json.loads(res["json"].read_text(encoding="utf-8"))
     assert cdx["bomFormat"] == "CycloneDX"

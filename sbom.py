@@ -286,7 +286,7 @@ _VENDOR_DIR_ALIASES = {
 
 
 def _find_vendored_license(dist: md.Distribution, pkg_name: str) -> str:
-    """從 dist-info/licenses/.../_vendor/<pkg>/LICENSE* 推斷 vendored 套件授權。"""
+    """從 dist-info/licenses/.../_vendor/<pkg>/LICENSE* 或 _vendor/<pkg>*.dist-info/METADATA 推斷授權。"""
     norm = normalize_pkg_name(pkg_name)
     candidates = {norm, norm.replace("-", "_"), *_VENDOR_DIR_ALIASES.get(norm, ())}
     for f in dist.files or []:
@@ -303,6 +303,20 @@ def _find_vendored_license(dist: md.Distribution, pkg_name: str) -> str:
                         return inferred
                 except OSError:
                     continue
+        if any(f"/_vendor/{c}-" in low and low.endswith(".dist-info/metadata") for c in candidates):
+            try:
+                content = Path(dist.locate_file(f)).read_text(encoding="utf-8", errors="ignore")
+                for line in content.splitlines():
+                    if line.startswith("License-Expression:"):
+                        val = line.split(":", 1)[1].strip()
+                        if val:
+                            return val
+                    if line.startswith("License:"):
+                        val = _normalize_license_text(line.split(":", 1)[1].strip())
+                        if val:
+                            return val
+            except OSError:
+                continue
     return "UNKNOWN"
 
 
