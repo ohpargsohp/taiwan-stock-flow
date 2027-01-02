@@ -2,6 +2,27 @@
 
 All notable changes to `taiwan-stock-flow` are documented here.
 
+## v1.4.0
+
+Changes since v1.3.0:
+
+### Added
+- **Built-in SBOM generator (`sbom.py`)**: Scans all direct, transitive, dev, and build-tool dependencies plus **nested / internal SBOMs and bundled sub-components** — including PEP 770 embedded SBOM files (`*.dist-info/sboms/*.json` in CycloneDX/SPDX format), vendored libraries (`_vendor/vendor.txt`), wheel-bundled C/native shared libraries (`libxml2`, `libxslt`, `.libs/*.so`/`.dll`), and Python runtime C libraries (`sqlite`, `openssl`, `zlib`, `expat`).
+- **Dual SBOM outputs**:
+  - **CycloneDX 1.5 JSON (`*-sbom.cdx.json`)**: Machine-readable with nested sub-components and full dependency graph.
+  - **Human-readable Excel (`*-sbom.xlsx`)**: 4 formatted worksheets (`總覽`, `全部元件清單`, `內部與嵌套SBOM`, `依賴關係樹`) with license breakdown and Copyleft (GPL/AGPL/LGPL) risk check.
+- **Automated Release SBOM assets**: `.github/workflows/release.yml` automatically generates and attaches both `*-sbom.cdx.json` and `*-sbom.xlsx` to every GitHub Release and appends an SBOM summary table to the release notes.
+- **Human-readable README flowcharts**: Replaced Mermaid blocks in `README.md` and `README.zh-TW.md` with custom studio-grade SVG flowcharts (`docs/images/workflow*.svg`, `docs/images/schedule*.svg`).
+- **SBOM unit tests**: Added `tests/test_sbom.py` covering PEP 770 CycloneDX/SPDX embedded SBOM parsing, `vendor.txt` discovery, C-library detection, CycloneDX 1.5 output, and Excel workbook generation (30 unit tests total).
+
+---
+
+### 繁體中文重點摘要
+- **內建 SBOM 掃描器（`sbom.py`）**：自動掃描執行期直接／遞移套件、開發與建置工具，以及各工具內部的次級元件（PEP 770 內嵌 CycloneDX／SPDX SBOM、`pip/_vendor/vendor.txt` 內建套件、`lxml` 內嵌 `libxml2`/`libxslt`、`.libs` 原生共享庫、Python 內建 `SQLite`/`OpenSSL`/`zlib`/`expat`）。
+- **雙格式輸出**：同時產出標準 **CycloneDX 1.5 JSON** 與給人看／合規稽核用的 **4 頁籤 Excel 報表（`sbom.xlsx`）**（含「總覽」、「全部元件清單」、「內部與嵌套SBOM」、「依賴關係樹」及 Copyleft 授權檢查）。
+- **自動附加至 GitHub Release**：發版 workflow 會自動產出並將 `sbom.cdx.json` 與 `sbom.xlsx` 附加到 Release 下載清單。
+- **重繪 README 流程圖**：改用簡潔美觀的自製中英文 SVG 流程圖與早晚雙排程時間軸圖。
+
 ## v1.3.0
 
 Changes since v1.2.0:

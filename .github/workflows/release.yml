@@ -32,7 +32,13 @@ jobs:
           cp watchlist.example.py watchlist.py
           pytest -v
 
-      - name: Extract release notes
+      - name: Generate SBOM (CycloneDX JSON + Excel)
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python sbom.py --version "$TAG" --out-dir dist
+
+      - name: Extract release notes and append SBOM summary
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -53,23 +59,31 @@ jobs:
               if m:
                   notes = m.group(1).strip()
 
+          summary_file = Path(f"dist/taiwan-stock-flow-{tag}-sbom-summary.md")
+          if summary_file.exists():
+              summary = summary_file.read_text(encoding="utf-8").strip()
+              notes = f"{notes}\n\n---\n\n{summary}" if notes else summary
+
           Path("release_notes.md").write_text(notes, encoding="utf-8")
-          print(f"Extracted {len(notes)} chars for {tag}")
+          print(f"Prepared release notes ({len(notes)} chars) for {tag}")
           PY
 
-      - name: Publish or update GitHub Release
+      - name: Publish or update GitHub Release with SBOM assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          if [ -s release_notes.md ]; then
-            if gh release view "$TAG" >/dev/null 2>&1; then
+          CDX="dist/taiwan-stock-flow-${TAG}-sbom.cdx.json"
+          XLSX="dist/taiwan-stock-flow-${TAG}-sbom.xlsx"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ -s release_notes.md ]; then
               gh release edit "$TAG" --title "$TAG" --notes-file release_notes.md
-            else
-              gh release create "$TAG" --title "$TAG" --notes-file release_notes.md
             fi
+            gh release upload "$TAG" "$CDX" "$XLSX" --clobber
           else
-            if ! gh release view "$TAG" >/dev/null 2>&1; then
-              gh release create "$TAG" --title "$TAG" --generate-notes
+            if [ -s release_notes.md ]; then
+              gh release create "$TAG" "$CDX" "$XLSX" --title "$TAG" --notes-file release_notes.md
+            else
+              gh release create "$TAG" "$CDX" "$XLSX" --title "$TAG" --generate-notes
             fi
           fi

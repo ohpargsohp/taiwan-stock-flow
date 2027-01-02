@@ -89,10 +89,11 @@ All outputs go to `data/` (git-ignored): `chip.db`, `chip_report_YYYYMMDD.xlsx` 
 
 - **Config** (`config.py`): `DB_PATH`, `EXCEL_PATH`, `JSON_PATH`, `LOG_PATH`, `SLEEP_SEC`, `EXCEL_RECENT_DAYS` (set `None` for full Excel history).
 - **Add a data source**: Drop a `DataProvider` subclass into `providers/` with `name`, `pk`, `schema`, and `fetch(date_str)` — auto-discovered with zero changes to `main.py` or `storage.py`.
-- **Tests**:
+- **Tests & SBOM**:
   ```bash
   pip install -r requirements-dev.txt
   pytest -v
+  python sbom.py   # outputs CycloneDX 1.5 JSON + human-readable Excel to dist/
   ```
 
 ## Disclaimer & License

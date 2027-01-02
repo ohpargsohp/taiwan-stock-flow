@@ -89,10 +89,11 @@ pip install -r requirements.txt
 
 - **設定**（`config.py`）：`DB_PATH`、`EXCEL_PATH`、`JSON_PATH`、`LOG_PATH`、`SLEEP_SEC`、`EXCEL_RECENT_DAYS`（設為 `None` 則匯出全部歷史）。
 - **新增資料源**：在 `providers/` 新增繼承 `DataProvider` 的類別（定義 `name`、`pk`、`schema`、`fetch(date_str)`），程式啟動會自動載入建表。
-- **執行測試**：
+- **測試與 SBOM 產出**：
   ```bash
   pip install -r requirements-dev.txt
   pytest -v
+  python sbom.py   # 產出 CycloneDX 1.5 JSON 與給人看的 4 頁籤 Excel SBOM 至 dist/
   ```
 
 ## 免責聲明與授權
