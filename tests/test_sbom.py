@@ -60,7 +60,7 @@ def test_parse_embedded_cyclonedx_and_spdx_sboms():
     assert res_spdx[0]["purl"] == "pkg:generic/libbaz@2.0.1"
 
 
-def test_discover_internal_components_reads_pep770_and_vendor_txt(tmp_path):
+def test_discover_internal_components_merges_pep770_and_vendor_txt(tmp_path):
     sbom_file = tmp_path / "demo-1.0.dist-info" / "sboms" / "bundled.cdx.json"
     sbom_file.parent.mkdir(parents=True)
     sbom_file.write_text(
@@ -68,7 +68,9 @@ def test_discover_internal_components_reads_pep770_and_vendor_txt(tmp_path):
             "bomFormat": "CycloneDX",
             "specVersion": "1.5",
             "components": [
-                {"name": "inner-c-lib", "version": "3.4.5", "licenses": [{"license": {"id": "MIT"}}]}
+                {"name": "demo", "version": ""},  # 自參照應被略過
+                {"name": "inner-c-lib", "version": "3.4.5", "licenses": [{"license": {"id": "MIT"}}]},
+                {"name": "vendored-pkg", "version": "1.2.3"},  # 與 vendor.txt 重疊且未填 license
             ],
         }),
         encoding="utf-8",
@@ -81,10 +83,18 @@ def test_discover_internal_components_reads_pep770_and_vendor_txt(tmp_path):
     lic_file.parent.mkdir(parents=True)
     lic_file.write_text("MIT License\nPermission is hereby granted, free of charge...", encoding="utf-8")
 
+    isc_file = tmp_path / "demo-1.0.dist-info" / "licenses" / "_vendor" / "sub_pkg" / "LICENSE"
+    isc_file.parent.mkdir(parents=True)
+    isc_file.write_text(
+        "Permission to use, copy, modify, and distribute this software for any purpose with or without fee is hereby granted.",
+        encoding="utf-8",
+    )
+
     rel_files = [
         "demo-1.0.dist-info/sboms/bundled.cdx.json",
         "demo/_vendor/vendor.txt",
         "demo-1.0.dist-info/licenses/_vendor/vendored_pkg/LICENSE",
+        "demo-1.0.dist-info/licenses/_vendor/sub_pkg/LICENSE",
     ]
 
     class FakeMeta:
@@ -103,18 +113,25 @@ def test_discover_internal_components_reads_pep770_and_vendor_txt(tmp_path):
 
     items = sbom.discover_internal_components(fake_dist)
     by_name = {i["name"]: i for i in items}
-    assert "inner-c-lib" in by_name
+    assert "demo" not in by_name
+    assert len(items) == 3  # vendored-pkg 合併去重為 1 筆
     assert by_name["inner-c-lib"]["internal_type"] == "PEP 770 Embedded SBOM (CycloneDX)"
-    assert "vendored-pkg" in by_name
-    assert by_name["vendored-pkg"]["version"] == "1.2.3"
+    assert by_name["vendored-pkg"]["internal_type"] == "PEP 770 Embedded SBOM + Vendored"
     assert by_name["vendored-pkg"]["license"] == "MIT"
-    assert "sub-pkg" in by_name
-    assert by_name["sub-pkg"]["version"] == "4.5.6"
+    assert by_name["sub-pkg"]["license"] == "ISC"
 
 
 def test_generate_sbom_outputs_valid_cyclonedx_and_excel(tmp_path):
     repo_root = Path(__file__).resolve().parent.parent
     res = sbom.generate_sbom(repo_root=repo_root, out_dir=tmp_path, version="v1.4.0-test")
+
+    # 確認無 UNKNOWN 授權殘留
+    unknowns = [
+        c["name"]
+        for c in res["data"]["packages"] + res["data"]["internal_components"]
+        if c["license"] == "UNKNOWN"
+    ]
+    assert unknowns == [], f"Unexpected UNKNOWN licenses: {unknowns}"
 
     cdx = json.loads(res["json"].read_text(encoding="utf-8"))
     assert cdx["bomFormat"] == "CycloneDX"

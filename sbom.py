@@ -100,21 +100,25 @@ def _normalize_license_text(raw: str | None) -> str | None:
 
 
 def _infer_license_from_body(text: str) -> str | None:
-    head = text[:1500].lower()
+    head = text[:8000].lower()
     if "permission is hereby granted, free of charge" in head or "mit license" in head:
         return "MIT"
     if "apache license" in head and "version 2.0" in head:
         return "Apache-2.0"
     if "mozilla public license" in head and "2.0" in head:
         return "MPL-2.0"
+    if (
+        "isc license" in head
+        or "permission to use, copy, modify, and distribute this software for any" in head
+        or "permission to use, copy, modify, and/or distribute this software" in head
+    ):
+        return "ISC"
+    if "python software foundation" in head or "psf license" in head:
+        return "PSF-2.0"
     if "redistribution and use in source and binary forms" in head:
         if "neither the name of" in head:
             return "BSD-3-Clause"
         return "BSD-2-Clause"
-    if "isc license" in head:
-        return "ISC"
-    if "python software foundation" in head or "psf license" in head:
-        return "PSF-2.0"
     if "gnu lesser general public license" in head:
         return "LGPL"
     if "gnu general public license" in head:
@@ -276,16 +280,21 @@ def parse_embedded_sbom_json(data: dict, source_path: str, parent_name: str, par
     return items
 
 
+_VENDOR_DIR_ALIASES = {
+    "setuptools": ("pkg_resources",),
+}
+
+
 def _find_vendored_license(dist: md.Distribution, pkg_name: str) -> str:
     """從 dist-info/licenses/.../_vendor/<pkg>/LICENSE* 推斷 vendored 套件授權。"""
     norm = normalize_pkg_name(pkg_name)
-    alt = norm.replace("-", "_")
+    candidates = {norm, norm.replace("-", "_"), *_VENDOR_DIR_ALIASES.get(norm, ())}
     for f in dist.files or []:
         f_str = str(f).replace("\\", "/")
         low = f_str.lower()
         if "_vendor/" not in low:
             continue
-        if f"/_vendor/{norm}/" in low or f"/_vendor/{alt}/" in low:
+        if any(f"/_vendor/{c}/" in low for c in candidates):
             if Path(low).name.startswith(("license", "copying")):
                 try:
                     content = Path(dist.locate_file(f)).read_text(encoding="utf-8", errors="ignore")
@@ -298,18 +307,37 @@ def _find_vendored_license(dist: md.Distribution, pkg_name: str) -> str:
 
 
 def discover_internal_components(dist: md.Distribution) -> list[dict]:
-    """掃描單一已安裝 Python 套件內部的 SBOM、vendored 套件與內嵌原生函式庫。"""
+    """掃描單一已安裝 Python 套件內部的 SBOM、vendored 套件與內嵌原生函式庫。
+    若同一內部元件同時出現在 PEP 770 內嵌 SBOM 與 vendor.txt，會合併去重並補齊授權。"""
     parent_name = dist.metadata["Name"]
     parent_norm = normalize_pkg_name(parent_name)
     parent_ver = dist.version
     found: list[dict] = []
-    seen_keys: set[tuple[str, str, str]] = set()
+    by_key: dict[tuple[str, str], dict] = {}
 
-    def add_item(item: dict):
-        key = (item["internal_type"], item["name"].lower(), item["version"])
-        if key not in seen_keys:
-            seen_keys.add(key)
+    def add_or_merge(item: dict):
+        item_norm = normalize_pkg_name(item["name"])
+        # 略過內嵌 SBOM 中指向父工具本身的自參照項目（例如 pip -> pip==unknown）
+        if item_norm == parent_norm and item["version"] in ("unknown", "", parent_ver):
+            return
+        key = (item_norm, item["version"])
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = item
             found.append(item)
+            return
+        # 合併 PEP 770 SBOM 與 vendor.txt 重複項目，保留較完整的授權與來源
+        if item["internal_type"] not in existing["internal_type"]:
+            if "PEP 770" in existing["internal_type"] and item["internal_type"] == "Vendored Library":
+                existing["internal_type"] = "PEP 770 Embedded SBOM + Vendored"
+            else:
+                existing["internal_type"] = f"{existing['internal_type']} + {item['internal_type']}"
+        if existing["license"] == "UNKNOWN" and item["license"] != "UNKNOWN":
+            existing["license"] = item["license"]
+        if item["source"] not in existing["source"]:
+            existing["source"] = f"{existing['source']} ; {item['source']}"
+        if existing["purl"].startswith("pkg:generic/") and item["purl"].startswith("pkg:pypi/"):
+            existing["purl"] = item["purl"]
 
     files = list(dist.files or [])
 
@@ -332,7 +360,9 @@ def discover_internal_components(dist: md.Distribution) -> list[dict]:
                 continue
             data = json.loads(p.read_text(encoding="utf-8"))
             for item in parse_embedded_sbom_json(data, f"{parent_name}:{cand}", parent_name, parent_ver):
-                add_item(item)
+                if item["license"] == "UNKNOWN":
+                    item["license"] = _find_vendored_license(dist, item["name"])
+                add_or_merge(item)
         except Exception:
             continue
 
@@ -351,7 +381,7 @@ def discover_internal_components(dist: md.Distribution) -> list[dict]:
                     continue
                 v_name, v_ver = m.group(1), m.group(2)
                 v_lic = _find_vendored_license(dist, v_name)
-                add_item({
+                add_or_merge({
                     "parent_name": parent_name,
                     "parent_version": parent_ver,
                     "internal_type": "Vendored Library",
@@ -370,7 +400,7 @@ def discover_internal_components(dist: md.Distribution) -> list[dict]:
 
             libxml_ver = ".".join(str(x) for x in etree.LIBXML_VERSION)
             libxslt_ver = ".".join(str(x) for x in etree.LIBXSLT_VERSION)
-            add_item({
+            add_or_merge({
                 "parent_name": parent_name,
                 "parent_version": parent_ver,
                 "internal_type": "Bundled C Library",
@@ -381,7 +411,7 @@ def discover_internal_components(dist: md.Distribution) -> list[dict]:
                 "source": "lxml.etree.LIBXML_VERSION",
                 "component_type": "library",
             })
-            add_item({
+            add_or_merge({
                 "parent_name": parent_name,
                 "parent_version": parent_ver,
                 "internal_type": "Bundled C Library",
@@ -403,7 +433,7 @@ def discover_internal_components(dist: md.Distribution) -> list[dict]:
             fname = Path(f_str).name
             m = _SHARED_LIB_NAME_RE.match(fname)
             lib_name = m.group(1) if m else fname
-            add_item({
+            add_or_merge({
                 "parent_name": parent_name,
                 "parent_version": parent_ver,
                 "internal_type": "Bundled Native Shared Lib",
